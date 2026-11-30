@@ -405,6 +405,11 @@ class StockFloaterApp:
         self._bind_main_resize(self.root)
         self.root.bind("<Configure>", self._sync_backdrop, add="+")
         self.root.bind("<Map>", self._on_root_map, add="+")
+        self.root.bind("<F1>", lambda _event: self.open_help())
+        self.root.bind("<Control-comma>", lambda _event: self.open_settings())
+        self.root.bind("<Control-r>", lambda _event: self.refresh_quotes())
+        self.root.bind("<Control-Tab>", self._toggle_active_view)
+        self.root.bind("<Control-h>", lambda _event: self.hide_window())
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         # Solid hit targets avoid transparent-color click-through at the edges.
         self._edge_frames = []
@@ -870,6 +875,10 @@ class StockFloaterApp:
         self.canvas.yview_moveto(0)
         self.render_all_rows(self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
         return "break"
+
+    def _toggle_active_view(self, _event: tk.Event | None = None) -> str:
+        target = "holdings" if self._active_view == "watchlist" else "watchlist"
+        return self._set_active_view(target)
 
     def _update_view_tabs(self) -> None:
         if not hasattr(self, "watchlist_tab"):
@@ -2278,6 +2287,11 @@ class StockFloaterApp:
             "• 右键空白处打开设置、缩放、透明度、开机启动、启动后隐藏到托盘、查看异常日志和退出；双击标题栏退出。\n"
             "• 最小化/关闭托盘：隐藏到托盘后可从托盘恢复或退出。\n"
             "• 右键菜单「透明度」可调 0-100%，只改变背景，文字保持清晰。\n\n"
+            "快捷键与鼠标快捷操作：\n"
+            "• F1：打开使用说明；Ctrl+,：打开设置；Ctrl+R：立即刷新行情。\n"
+            "• Ctrl+Tab：切换「自选/我的持仓」；Ctrl+H：隐藏到托盘。\n"
+            "• 鼠标中键上下拖动：调节背景透明度，文字始终保持 100% 清晰。\n"
+            "• 双击标题栏：退出程序；鼠标滚轮：滚动列表。\n\n"
             "版本说明：\n"
             "• 持仓总览、标签记忆、指数分区、顶部时钟和市场状态、白灰交替列表。\n"
             "• 配置自动备份、损坏恢复、异常日志（菜单可查看）和开机启动设置。\n\n"
