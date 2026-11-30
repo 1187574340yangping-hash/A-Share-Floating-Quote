@@ -42,7 +42,9 @@ from .market_data import (
 )
 from .quote_cache import merge_quotes_with_cache
 from .windowing import (
+    apply_background_blur,
     clamp_window_position,
+    clear_background_blur,
     close_wake_event,
     consume_wake_request,
     create_wake_event,
@@ -50,6 +52,7 @@ from .windowing import (
     set_startup_enabled,
     startup_command,
     virtual_screen_bounds,
+    window_handle,
 )
 from .tray import TrayIcon
 
@@ -64,6 +67,8 @@ HIDDEN_DIALOG_Y = -32000
 
 BACKDROP_BG = "#0b0d0f"
 TRANSPARENT_KEY = "#010203"
+# Desktop tone used to blend panel backgrounds when opacity < 100%.
+TINT_TARGET = (0x2B, 0x31, 0x38)
 TITLE_BAND_BG = "#15181d"
 
 # 微信风格标题栏配色
@@ -107,10 +112,24 @@ MARKET_GROUP_NAME = "指数"
 BOARD_GROUP_NAME = "板块"
 CHIP_BG = "#e8eaed"
 CHIP_FG = "#3c4043"
+CHIP_BG_DARK = "#26313d"
+CHIP_FG_INVERTED = "#eef2f7"
 ROW_BG_A = "#ffffff"
 ROW_BG_B = "#f1f4f8"
 ROW_FG = "#1f2329"
 ROW_MUTED_FG = "#6b7280"
+# Text color used once the panel background has been tinted dark by the
+# opacity slider, so labels stay readable instead of turning black-on-gray.
+ROW_FG_INVERTED = "#eef2f7"
+ROW_MUTED_FG_INVERTED = "#aab4c0"
+# Brighter variants used once the background is dark, so the up/down colors
+# stay readable instead of sinking into the tinted panel.
+UP_COLOR = "#d44d4d"
+DOWN_COLOR = "#29985b"
+UP_COLOR_INVERTED = "#ff6b6b"
+DOWN_COLOR_INVERTED = "#3ddc84"
+NEUTRAL_COLOR = "#9fa5a9"
+NEUTRAL_COLOR_INVERTED = "#c2c7cc"
 
 
 def opacity_from_middle_drag(start_opacity: float, dy: int) -> float:
@@ -308,6 +327,7 @@ class StockFloaterApp:
             self._bind_title_drag(widget)
 
         body = tk.Frame(shell, bg=TRANSPARENT_KEY)
+        self.body_frame = body
         body.pack(side="top", fill="both", expand=True)
 
         self.view_tabs = tk.Frame(body, bg=TRANSPARENT_KEY, height=self._scaled(30))
@@ -339,6 +359,15 @@ class StockFloaterApp:
             padx=self._scaled(6),
             pady=self._scaled(4),
         )
+        # Backgrounds that must follow the opacity slider (text colors never do).
+        self._tint_widgets: list[tuple[tk.Widget, str]] = [
+            (self.container, ROW_BG_B),
+            (self.canvas, ROW_BG_B),
+        ]
+        # (widget, base background, base foreground) triples kept in sync so
+        # that text flips to a light color once the panel background is tinted.
+        self._fg_widgets: list[tuple[tk.Widget, str, str]] = []
+        self._native_blur = False
         self.canvas_window = self.canvas.create_window(
             (0, 0), window=self.container, anchor="nw"
         )
@@ -398,6 +427,8 @@ class StockFloaterApp:
         self._wake_job = self.root.after(250, self._poll_wake)
         self._apply_opacity()
         self._sync_backdrop()
+        # Register the native blur once the window is mapped.
+        self.root.after(120, self._apply_opacity)
 
     def run(self) -> None:
         self._update_clock()
@@ -683,6 +714,42 @@ class StockFloaterApp:
             else:
                 self.row_widgets.append(self._create_quote_row(row_data))
         self._update_render_rows(rows)
+        # Rows are rebuilt from scratch, so the opacity tint has to be
+        # reapplied; otherwise a refreshed list is always painted light-theme.
+        self._reapply_text_tint()
+
+    def _reapply_text_tint(self) -> None:
+        """Recompute text colors for the current opacity, dropping dead widgets."""
+        alive_bg: list[tuple[tk.Widget, str]] = []
+        for widget, base in self._tint_widgets:
+            try:
+                if not widget.winfo_exists():
+                    continue
+                widget.configure(bg=self._tint_color(base))
+            except (tk.TclError, AttributeError):
+                continue
+            alive_bg.append((widget, base))
+        self._tint_widgets = alive_bg
+
+        # Canvas items do not inherit the Canvas background. Redraw section
+        # chips as well, otherwise the old light chip remains after changing
+        # opacity until the next full list refresh.
+        for widgets in self.row_widgets:
+            chip = widgets.get("chip")
+            if isinstance(chip, tk.Canvas) and chip.winfo_exists():
+                self._draw_section_chip(chip, chip._chip_text, chip._chip_accent)
+
+        alive: list[tuple[tk.Widget, str, str]] = []
+        for widget, base_bg, base_fg in self._fg_widgets:
+            try:
+                if not widget.winfo_exists():
+                    continue
+                widget.configure(bg=self._tint_color(base_bg))
+                widget.configure(fg=self._fg_for(base_fg, base_bg))
+            except (tk.TclError, AttributeError):
+                continue
+            alive.append((widget, base_bg, base_fg))
+        self._fg_widgets = alive
 
     def _update_render_rows(self, rows: list[dict[str, object]]) -> None:
         for widgets, row_data in zip(self.row_widgets, rows):
@@ -742,16 +809,26 @@ class StockFloaterApp:
 
             percent_label = widgets.get("percent_label")
             if isinstance(percent_label, tk.Label):
+                percent_fg = str(row_data.get("percent_fg", NEUTRAL_COLOR))
                 self._configure_label(
                     percent_label,
                     text=str(row_data["percent_text"]),
-                    fg=str(row_data["percent_fg"]),
+                    fg=percent_fg,
+                )
+                # Keep the tint registry in sync with the new base color.
+                self._tint_fg_widget(
+                    percent_label,
+                    self._row_bg(row_data.get("index", 0)),
+                    percent_fg,
                 )
 
             target = row_data.get("chart_target")
             if isinstance(target, ChartTarget):
                 self._bind_chart_labels(widgets, target)
 
+        # The loop above resets neutral labels to the light-theme color, so the
+        # opacity tint has to be put back or a live refresh undoes it.
+        self._reapply_text_tint()
     def _configure_label(self, label: tk.Label, **options: object) -> None:
         changed = {key: value for key, value in options.items() if str(label.cget(key)) != str(value)}
         if changed:
@@ -906,16 +983,102 @@ class StockFloaterApp:
             save_settings(self.settings)
         return "break"
 
-    # ---------------- 单窗口透明度（稳定模式） ----------------
+    # ---------------- 背景半透明（系统级模糊，文字始终清晰） ----------------
     def _window_alpha(self) -> float:
         return 1.0
 
-    def _apply_opacity(self) -> None:
-        # 0% keeps a faint background so the window remains discoverable.
-        alpha = 0.12 + 0.88 * max(0.0, min(1.0, self.settings.opacity))
+    def _tint_color(self, base: str) -> str:
+        """Background color for the current opacity setting.
+
+        Below 100% the flat list background is switched to the transparent
+        color key so the desktop (blurred by the native acrylic effect) really
+        shows through, while the labels stay fully opaque on top of it.
+        A tinted solid is kept as the fallback for the frames that sit inside
+        the transparent area, so the alternating row stripes remain readable.
+        """
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        if opacity >= 1.0:
+            return base
+        if base in {ROW_BG_A, ROW_BG_B, CHIP_BG}:
+            return TRANSPARENT_KEY
         try:
-            self.backdrop.attributes("-alpha", round(alpha, 2))
+            r, g, b = (int(base[i : i + 2], 16) for i in (1, 3, 5))
+        except (ValueError, IndexError):
+            return base
+        # 0% still keeps ~18% of the color so the panel never fully vanishes.
+        mix = 0.18 + 0.82 * opacity
+        tr, tg, tb = TINT_TARGET
+        return "#{:02x}{:02x}{:02x}".format(
+            int(r * mix + tr * (1 - mix)),
+            int(g * mix + tg * (1 - mix)),
+            int(b * mix + tb * (1 - mix)),
+        )
+
+    def _fg_for(self, base_fg: str, base_bg: str) -> str:
+        """Pick a readable text color for the current background tint.
+
+        The decision is based on the *actual* blended background luminance, not
+        on a fixed opacity threshold: at 60% the panel is already a mid gray
+        where dark text turns muddy, so the text has to flip to light there too.
+        """
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        if opacity >= 1.0:
+            return base_fg
+        blended = self._tint_color(base_bg)
+        try:
+            r, g, b = (int(blended[i : i + 2], 16) for i in (1, 3, 5))
+        except (ValueError, IndexError):
+            return base_fg
+        # Rec. 709 luma of the blended background.
+        luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        if luma >= 168:
+            return base_fg
+        if base_fg == ROW_MUTED_FG:
+            return ROW_MUTED_FG_INVERTED
+        if base_fg == UP_COLOR:
+            return UP_COLOR_INVERTED
+        if base_fg == DOWN_COLOR:
+            return DOWN_COLOR_INVERTED
+        if base_fg == NEUTRAL_COLOR:
+            return NEUTRAL_COLOR_INVERTED
+        return ROW_FG_INVERTED
+
+    def _tint_bg_widget(self, widget: tk.Widget, base_bg: str) -> None:
+        """Register a container whose background must follow the opacity setting."""
+        for position, (known, _bg) in enumerate(self._tint_widgets):
+            if known is widget:
+                self._tint_widgets[position] = (widget, base_bg)
+                return
+        self._tint_widgets.append((widget, base_bg))
+
+    def _tint_fg_widget(self, widget: tk.Widget, base_bg: str, base_fg: str) -> None:
+        """Register a text widget whose color must follow the opacity setting."""
+        for position, (known, _bg, _fg) in enumerate(self._fg_widgets):
+            if known is widget:
+                self._fg_widgets[position] = (widget, base_bg, base_fg)
+                return
+        self._fg_widgets.append((widget, base_bg, base_fg))
+
+    def _apply_opacity(self) -> None:
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        # 1) native acrylic behind the window (Win11 DWM, Win10 accent policy)
+        hwnd = window_handle(self.root)
+        if hwnd:
+            self._native_blur = apply_background_blur(hwnd, opacity)
+        # 2) paint the flat areas with the blended tint so the background
+        #    really becomes see-through, then re-tint every labelled row.
+        try:
+            self.canvas.configure(bg=self._tint_color(ROW_BG_B))
+        except tk.TclError:
+            pass
+        self._reapply_text_tint()
+        # 3) root stays at alpha 1.0 so text never fades.
+        try:
             self.root.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
+        try:
+            self.backdrop.attributes("-alpha", round(0.12 + 0.88 * opacity, 2))
         except (tk.TclError, AttributeError):
             pass
 
@@ -1179,20 +1342,38 @@ class StockFloaterApp:
         ]
         return canvas.create_polygon(points, smooth=True, **kwargs)
 
+    def _chip_background(self) -> str:
+        """Chip fill that reads well on the current panel background."""
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        if opacity >= 1.0:
+            return CHIP_BG
+        return CHIP_BG_DARK
+
+    def _chip_foreground(self, chip_bg: str) -> str:
+        try:
+            r, g, b = (int(chip_bg[i : i + 2], 16) for i in (1, 3, 5))
+        except (ValueError, IndexError):
+            return CHIP_FG
+        luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return CHIP_FG if luma >= 150 else CHIP_FG_INVERTED
+
     def _draw_section_chip(self, canvas: tk.Canvas, text: str, accent: str) -> None:
         canvas.delete("all")
         width = max(40, canvas.winfo_width())
         height = max(16, canvas.winfo_height())
         radius = min(9, height // 2)
         bar_width = self._scaled(6)
-        self._rounded_rect(canvas, 2, 2, width - 2, height - 2, radius, fill=CHIP_BG, outline="")
+        # The chip has to stay readable on a transparent (dark) background.
+        chip_bg = self._chip_background()
+        chip_fg = self._chip_foreground(chip_bg)
+        self._rounded_rect(canvas, 2, 2, width - 2, height - 2, radius, fill=chip_bg, outline="")
         self._rounded_rect(canvas, 2, 2, bar_width, height - 2, radius, fill=accent, outline="")
         canvas.create_text(
             bar_width + self._scaled(4),
             height // 2,
             text=text,
             anchor="w",
-            fill=CHIP_FG,
+            fill=chip_fg,
             font=self._font(8, "Microsoft YaHei UI", "bold"),
         )
 
@@ -1207,6 +1388,7 @@ class StockFloaterApp:
             height=self._scaled(20),
         )
         canvas.pack(anchor="w", fill="x", pady=(self._scaled(4), self._scaled(1)))
+        self._tint_bg_widget(canvas, ROW_BG_B)
         canvas._chip_text = text
         canvas._chip_accent = accent
         self._draw_section_chip(canvas, text, accent)
@@ -1221,6 +1403,7 @@ class StockFloaterApp:
         price_text = str(row_data["price_text"])
         row_bg = self._row_bg(row_data.get("index", 0))
         row = tk.Frame(self.container, bg=row_bg)
+        self._tint_bg_widget(row, row_bg)
         row.pack(anchor="w", fill="x", pady=self._scaled(1))
         accent = str(row_data.get("accent", "#4ea1ff"))
         accent_bar = tk.Frame(row, bg=accent, width=self._scaled(4))
@@ -1273,6 +1456,7 @@ class StockFloaterApp:
             )
             detail_label.grid(row=1, column=2, columnspan=3, sticky="w", pady=(0, self._scaled(2)))
             self._bind_row_drag(detail_label)
+            self._tint_fg_widget(detail_label, row_bg, ROW_MUTED_FG)
             widgets["detail_label"] = detail_label
         if price_text:
             price_label = tk.Label(
@@ -1303,12 +1487,21 @@ class StockFloaterApp:
         percent_label.grid(row=0, column=percent_column, sticky="e")
         self._bind_row_drag(percent_label)
         widgets["percent_label"] = percent_label
+        # Percent keeps its up/down color, so only the neutral labels flip.
+        self._tint_fg_widget(index_label, row_bg, ROW_MUTED_FG)
+        self._tint_fg_widget(name_label, row_bg, ROW_FG)
+        if price_text:
+            self._tint_fg_widget(widgets["price_label"], row_bg, ROW_FG)
+        # The percent label keeps its red/green meaning but gets a brighter
+        # variant once the background turns dark.
+        self._tint_fg_widget(percent_label, row_bg, str(row_data.get("percent_fg", NEUTRAL_COLOR)))
         return widgets
 
     def _create_market_row(self, row_data: dict[str, object]) -> dict[str, object]:
         price_text = str(row_data["price_text"])
         row_bg = self._row_bg(row_data.get("index", 0))
         row = tk.Frame(self.container, bg=row_bg)
+        self._tint_bg_widget(row, row_bg)
         row.pack(anchor="w", fill="x", pady=self._scaled(1))
         accent = str(row_data.get("accent", "#f5a623"))
         accent_bar = tk.Frame(row, bg=accent, width=self._scaled(4))
@@ -1374,11 +1567,19 @@ class StockFloaterApp:
         percent_label.grid(row=0, column=percent_column, sticky="e")
         self._bind_row_drag(percent_label)
         widgets["percent_label"] = percent_label
+        self._tint_fg_widget(index_label, row_bg, ROW_MUTED_FG)
+        self._tint_fg_widget(name_label, row_bg, ROW_FG)
+        if price_text:
+            self._tint_fg_widget(widgets["price_label"], row_bg, ROW_FG)
+        # The percent label keeps its red/green meaning but gets a brighter
+        # variant once the background turns dark.
+        self._tint_fg_widget(percent_label, row_bg, str(row_data.get("percent_fg", NEUTRAL_COLOR)))
         return widgets
 
     def _create_summary_row(self, row_data: dict[str, object]) -> dict[str, object]:
         row_bg = self._row_bg(row_data.get("index", 1))
         row = tk.Frame(self.container, bg=row_bg)
+        self._tint_bg_widget(row, row_bg)
         row.pack(anchor="w", fill="x", pady=self._scaled(2))
         base_label = tk.Label(
             row,
@@ -1401,6 +1602,7 @@ class StockFloaterApp:
         self._bind_row_drag(row)
         self._bind_row_drag(base_label)
         self._bind_row_drag(profit_label)
+        self._tint_fg_widget(base_label, row_bg, ROW_MUTED_FG)
         return {"root": row, "base_label": base_label, "profit_label": profit_label}
 
     def _create_empty_row(self, row_data: dict[str, object]) -> dict[str, object]:
@@ -1415,6 +1617,7 @@ class StockFloaterApp:
         )
         label.pack(anchor="w")
         self._bind_row_drag(label)
+        self._tint_fg_widget(label, ROW_BG_A, ROW_FG)
         return {"root": label, "label": label}
 
     def _visible_items(self) -> list[StockItem]:
@@ -2103,10 +2306,13 @@ class StockFloaterApp:
         dialog.attributes("-topmost", True)
         dialog.resizable(False, False)
         self._apply_window_icon(dialog)
-        value = tk.DoubleVar(value=round(self.settings.opacity * 100))
+        original = self.settings.opacity
+        value = tk.DoubleVar(value=round(original * 100))
         readout = ttk.Label(dialog, text=f"{int(round(value.get()))}%")
 
-        ttk.Label(dialog, text="不透明度（仅背景，0% = 最透明）").pack(padx=14, pady=(12, 4))
+        ttk.Label(dialog, text="不透明度（仅背景，0% = 最透明，文字始终清晰）").pack(
+            padx=14, pady=(12, 4)
+        )
 
         def on_change(_event: object = None) -> None:
             percent = int(round(value.get()))
@@ -2128,6 +2334,16 @@ class StockFloaterApp:
         def apply_opacity() -> None:
             on_change()
             save_settings(self.settings)
+            dialog.destroy()
+
+        def cancel_opacity() -> None:
+            # Esc / closing without 完成 must not leave a preview-only value.
+            self.settings.opacity = original
+            self._apply_opacity()
+            dialog.destroy()
+
+        dialog.protocol("WM_DELETE_WINDOW", cancel_opacity)
+        dialog.bind("<Escape>", lambda _event: cancel_opacity(), add="+")
 
         ttk.Button(dialog, text="完成", command=apply_opacity).pack(padx=14, pady=(6, 12))
         self._place_dialog_near_root(dialog)

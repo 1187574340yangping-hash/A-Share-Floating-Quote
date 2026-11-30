@@ -290,3 +290,143 @@ def set_startup_enabled(
         return True
     except (OSError, ImportError):
         return False
+
+
+# ---------------------------------------------------------------------------
+# Native background translucency
+# ---------------------------------------------------------------------------
+# Tk's own `-alpha` fades the whole window, text included, which nobody wants
+# for a quote panel. Windows instead offers per-window composition effects that
+# only touch the area behind the window's own pixels:
+#   * Windows 11  -> DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE) = Acrylic
+#                    plus DWMWA_USE_IMMERSIVE_DARK_MODE for the tint
+#   * Windows 10  -> SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)
+# The Tk window itself must be painted with a transparent color key so those
+# effects can show through, and the alpha below controls how strong they are.
+
+_ACCENT_DISABLED = 0
+_ACCENT_ENABLE_BLURBEHIND = 3
+_ACCENT_ENABLE_ACRYLICBLURBEHIND = 4
+_DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+_DWMWA_SYSTEMBACKDROP_TYPE = 38
+_DWMSBT_MAINWINDOW = 2
+_DWMSBT_TRANSIENTWINDOW = 3
+
+
+def _dwm():
+    from ctypes import wintypes
+
+    dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+    dwm.DwmSetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    dwm.DwmSetWindowAttribute.restype = ctypes.c_long
+    return dwm
+
+
+def _set_accent(hwnd: int, accent_state: int, tint: int, alpha: int) -> bool:
+    """SetWindowCompositionAttribute with a gradient tint; Win10 fallback."""
+    from ctypes import wintypes
+
+    class AccentPolicy(ctypes.Structure):
+        _fields_ = [
+            ("AccentState", ctypes.c_int),
+            ("AccentFlags", ctypes.c_int),
+            ("GradientColor", ctypes.c_uint),
+            ("AnimationId", ctypes.c_int),
+        ]
+
+    class WindowCompositionAttributeData(ctypes.Structure):
+        _fields_ = [
+            ("Attribute", ctypes.c_int),
+            ("Data", ctypes.c_void_p),
+            ("SizeOfData", ctypes.c_size_t),
+        ]
+
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        setter = user32.SetWindowCompositionAttribute
+    except (AttributeError, OSError):
+        return False
+    setter.argtypes = [wintypes.HWND, ctypes.POINTER(WindowCompositionAttributeData)]
+    setter.restype = wintypes.BOOL
+
+    # GradientColor is 0xAABBGGRR — alpha first, then BGR.
+    gradient = ((alpha & 0xFF) << 24) | (tint & 0x00FFFFFF)
+    policy = AccentPolicy(accent_state, 2, gradient, 0)
+    data = WindowCompositionAttributeData(
+        19, ctypes.cast(ctypes.pointer(policy), ctypes.c_void_p), ctypes.sizeof(policy)
+    )
+    return bool(setter(hwnd, ctypes.byref(data)))
+
+
+def apply_background_blur(hwnd: int, opacity: float) -> bool:
+    """Apply acrylic/blur translucency to the area behind `hwnd`.
+
+    `opacity` is 0.0-1.0 and only controls the tint strength; text drawn by Tk
+    stays fully opaque. Returns True when a native effect was applied.
+    """
+    if not sys.platform.startswith("win") or not hwnd:
+        return False
+    opacity = max(0.0, min(1.0, opacity))
+    # Keep a floor so 0% is still a readable frosted panel, not a hole.
+    strength = int(round((0.10 + 0.90 * opacity) * 255))
+    applied = False
+
+    try:
+        dwm = _dwm()
+        version = ctypes.c_int(0)
+        dwm.DwmSetWindowAttribute(
+            hwnd, _DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(version), ctypes.sizeof(version)
+        )
+        dark = ctypes.c_int(1)
+        dwm.DwmSetWindowAttribute(
+            hwnd, _DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(dark), ctypes.sizeof(dark)
+        )
+        backdrop = ctypes.c_int(_DWMSBT_TRANSIENTWINDOW)
+        result = dwm.DwmSetWindowAttribute(
+            hwnd, _DWMWA_SYSTEMBACKDROP_TYPE, ctypes.byref(backdrop), ctypes.sizeof(backdrop)
+        )
+        applied = result == 0
+    except (AttributeError, OSError):
+        applied = False
+
+    accent_ok = _set_accent(hwnd, _ACCENT_ENABLE_ACRYLICBLURBEHIND, 0x00101820, strength)
+    if not accent_ok:
+        accent_ok = _set_accent(hwnd, _ACCENT_ENABLE_BLURBEHIND, 0x00101820, strength)
+    return applied or accent_ok
+
+
+def clear_background_blur(hwnd: int) -> None:
+    if not sys.platform.startswith("win") or not hwnd:
+        return
+    _set_accent(hwnd, _ACCENT_DISABLED, 0, 0)
+
+
+def window_handle(root) -> int:
+    """Win32 HWND of the *top level* window behind a Tk root/Toplevel.
+
+    `winfo_id()` returns the Tk child window, but DWM attributes and the
+    composition accent only work on the real top level window, so walk up the
+    parent chain (and fall back to the owner) until we reach it.
+    """
+    try:
+        hwnd = int(root.winfo_id())
+    except Exception:
+        return 0
+    if not hwnd:
+        return 0
+    if not sys.platform.startswith("win"):
+        return hwnd
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        # GA_ROOT = 2 -> the topmost ancestor, skipping owner chains.
+        ancestor = user32.GetAncestor(hwnd, 2)
+        if ancestor:
+            hwnd = int(ancestor)
+    except (AttributeError, OSError):
+        pass
+    return hwnd
