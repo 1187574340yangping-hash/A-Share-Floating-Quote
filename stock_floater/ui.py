@@ -57,7 +57,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.1.4"
+APP_VERSION = "v1.1.5"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
