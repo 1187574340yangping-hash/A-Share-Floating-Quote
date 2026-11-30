@@ -136,6 +136,10 @@ def normalize_stock_code(code: str) -> str:
         return ""
     prefix = clean[:2] if clean[:2] in {"sh", "sz", "bj"} else ""
     raw_code = clean[2:] if prefix else clean
+    if prefix:
+        # Explicit market prefix must be preserved: index codes like sh000001
+        # would otherwise be inferred as sz000001 (a different security).
+        return f"{prefix}{raw_code}"
     if len(raw_code) == 6 and raw_code.isdigit():
         if raw_code.startswith("5"):
             return f"sh{raw_code}"

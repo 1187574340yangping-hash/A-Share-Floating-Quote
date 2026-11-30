@@ -146,6 +146,7 @@ class StockFloaterApp:
         self._tray = None
         self._tray_job = None
         self._wake_job = None
+        self._clock_job = None
         self._backdrop_geometry = None
         self._backdrop_band_height = None
         self._active_view = normalize_view(getattr(self.settings, "last_view", "watchlist"))
@@ -209,7 +210,7 @@ class StockFloaterApp:
         self._bind_title_drag(self.title_label)
         self.status_label = tk.Label(
             self.title_bar,
-            text="行情 --:-- · 休市",
+            text="行情 --:--",
             bg=TITLE_BG,
             fg="#9aa4ad",
             font=self._font(7),
@@ -228,6 +229,30 @@ class StockFloaterApp:
             title_buttons, "📌", self.toggle_topmost, active=self.settings.always_on_top
         )
         self._bind_title_drag(self.title_bar)
+
+        self.info_bar = tk.Frame(shell, bg=TITLE_BG, height=self._scaled(20))
+        self.info_bar.pack(side="top", fill="x")
+        self.info_bar.pack_propagate(False)
+        self.clock_label = tk.Label(
+            self.info_bar,
+            text="",
+            bg=TITLE_BG,
+            fg="#9aa4ad",
+            font=self._font(7),
+            anchor="w",
+        )
+        self.clock_label.pack(side="left", padx=self._scaled(8))
+        self.session_label = tk.Label(
+            self.info_bar,
+            text="",
+            bg=TITLE_BG,
+            fg="#9aa4ad",
+            font=self._font(7),
+            anchor="e",
+        )
+        self.session_label.pack(side="right", padx=self._scaled(8))
+        for widget in (self.info_bar, self.clock_label, self.session_label):
+            self._bind_title_drag(widget)
 
         body = tk.Frame(shell, bg=TRANSPARENT_KEY)
         body.pack(side="top", fill="both", expand=True)
@@ -300,6 +325,7 @@ class StockFloaterApp:
         self._sync_backdrop()
 
     def run(self) -> None:
+        self._update_clock()
         self.render_rows({})
         self._ensure_root_visible(save=True)
         if not self._visible_items() and not self._visible_boards():
@@ -804,6 +830,34 @@ class StockFloaterApp:
         if consume_wake_request():
             self.show_window()
         self._wake_job = self.root.after(250, self._poll_wake)
+
+    def _update_clock(self) -> None:
+        if self._closing:
+            return
+        now = datetime.now()
+        self._configure_label(self.clock_label, text=now.strftime("%Y-%m-%d %H:%M:%S"))
+        state, next_time, color = self._market_session(now)
+        self._configure_label(self.session_label, text=f"{state} · {next_time}", fg=color)
+        self._clock_job = self.root.after(1000, self._update_clock)
+
+    @staticmethod
+    def _market_session(now: datetime) -> tuple[str, str, str]:
+        closed_color = "#9aa4ad"
+        open_color = "#4ea1ff"
+        if now.weekday() >= 5:
+            return "休市", "周一 09:30 开盘", closed_color
+        current = now.time()
+        if current < time(9, 15):
+            return "休市", "09:30 开盘", closed_color
+        if current < time(9, 30):
+            return "集合竞价", "09:30 开盘", "#f5a623"
+        if current < time(11, 30):
+            return "交易中", "11:30 休市", open_color
+        if current < time(13, 0):
+            return "午休", "13:00 开盘", closed_color
+        if current < time(15, 0):
+            return "交易中", "15:00 收盘", open_color
+        return "已收盘", "次日 09:30 开盘", closed_color
 
     def cycle_opacity(self) -> None:
         current = self.settings.opacity
@@ -1387,11 +1441,10 @@ class StockFloaterApp:
         else:
             self._quote_failed = True
         stamp = self._last_quote_update.strftime("%H:%M") if self._last_quote_update else "--:--"
-        state = "交易中" if self._is_active_market_time() else "休市"
         suffix = " · 部分缓存" if has_live and has_error else " · 连接失败/缓存" if self._quote_failed else ""
         self._configure_label(
             self.status_label,
-            text=f"行情 {stamp} · {state}{suffix}",
+            text=f"行情 {stamp}{suffix}",
             fg="#f5a623" if self._quote_failed else "#9aa4ad",
         )
 
@@ -2288,6 +2341,9 @@ class StockFloaterApp:
         if self._wake_job:
             self.root.after_cancel(self._wake_job)
             self._wake_job = None
+        if self._clock_job:
+            self.root.after_cancel(self._clock_job)
+            self._clock_job = None
         close_wake_event()
         if self._tray is not None:
             self._tray.close()
@@ -2314,6 +2370,9 @@ class StockFloaterApp:
         self.title_bar.configure(height=self._scaled(26))
         self.title_label.configure(font=self._font(8))
         self.status_label.configure(font=self._font(7))
+        self.info_bar.configure(height=self._scaled(20))
+        self.clock_label.configure(font=self._font(7))
+        self.session_label.configure(font=self._font(7))
         for button in (self.pin_button, self.min_button, self.max_button, self.opacity_button, self.close_button):
             button.configure(font=self._font(9))
         self._update_scroll_region()
