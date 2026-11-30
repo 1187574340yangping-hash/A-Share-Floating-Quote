@@ -12,7 +12,15 @@
 
 ## 界面预览
 
-![盯盘小窗](docs/images/floater.png)
+![盯盘小窗 v1.1.3](docs/images/floater-v1.1.3.png)
+
+> 自选标签页：顶部实时时钟与市场状态、白灰交替列表、指数独立分区，红涨绿跌。
+
+### 功能架构图解
+
+![功能架构](docs/images/architecture.svg)
+
+> 交互入口 → 显示分区 → 数据层 → 稳定性支撑，四个层次一目了然。
 
 ## 下载
 
@@ -21,6 +29,17 @@
 | 文件 | 说明 |
 | --- | --- |
 | A股盯盘小窗_持仓版.exe | 双击即可使用，不需要安装 Python |
+
+## 版本迭代
+
+当前版本 **v1.1.3**。完整更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+| 版本 | 日期 | 主要更新 |
+| --- | --- | --- |
+| v1.1.3 | 2026-11-30 | 异常日志、配置备份恢复、开机启动、问号帮助、右键分组与K线、代码归一化修复 |
+| v1.1.2 | 2026-11-30 | 指数独立分区、滚动与自适应缩放、透明度 0-100%、东方财富风格白灰列表 |
+| v1.1.1 | 2026-11-30 | 10 只 ETF 自选、指数代码归一化修复、顶部时钟与市场状态 |
+| v1.1.0-holdings | 2026-11-30 | 持仓总览、标签记忆、单实例唤醒、行情状态 |
 
 ## 功能
 
@@ -115,8 +134,12 @@ stock_floater/
   chart_data.py             分时与日K数据
   chart_popup.py            点击价格或涨跌幅弹出的图表小窗
   quote_cache.py            行情缓存
-  config.py                 设置读写
-  windowing.py              窗口位置与多屏处理
+  config.py                 设置读写、备份与恢复
+  diagnostics.py            异常日志
+  windowing.py              窗口位置、多屏与单实例唤醒
+  tray.py                   Windows 原生托盘
+docs/images/                 界面截图与架构图解
+CHANGELOG.md                 版本迭代记录
 ```
 
 ## 免责声明
@@ -146,6 +169,10 @@ python app.py
 ```
 
 or double-click `run.bat`.
+
+### Changelog
+
+Current version **v1.1.3**. See [CHANGELOG.md](CHANGELOG.md) for the full release history. Highlights: crash logging, config backup/recovery, start-on-boot, built-in help, right-click grouping and chart links, and ETF code normalization fixes.
 
 ### Data source
 

@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 470" width="100%" role="img" font-family="'Microsoft YaHei UI','Segoe UI',sans-serif">
+  <title>A股盯盘小窗功能架构图</title>
+  <desc>展示悬浮窗的交互入口、显示分区、数据层与稳定性支撑之间的关系</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .t{font-size:14px;fill:#1f2329}
+      .ts{font-size:12px;fill:#6b7280}
+      .th{font-size:14px;font-weight:500;fill:#1f2329}
+      .box{fill:#ffffff;stroke:#d3d1c7;stroke-width:0.5}
+      .arr{fill:none;stroke:#888780;stroke-width:1.5;marker-end:url(#arrow)}
+      .lbl{font-size:11px;fill:#6b7280}
+    </style>
+  </defs>
+
+  <text class="th" x="40" y="30">交互入口</text>
+  <g>
+    <rect class="box" x="40" y="42" width="140" height="50" rx="8" fill="#E6F1FB" stroke="#378ADD"/>
+    <text class="th" x="110" y="62" text-anchor="middle">左键</text>
+    <text class="ts" x="110" y="80" text-anchor="middle">标签切换 / 开K线</text>
+  </g>
+  <g>
+    <rect class="box" x="200" y="42" width="140" height="50" rx="8" fill="#E6F1FB" stroke="#378ADD"/>
+    <text class="th" x="270" y="62" text-anchor="middle">右键行</text>
+    <text class="ts" x="270" y="80" text-anchor="middle">分组 / 网页 / 股吧</text>
+  </g>
+  <g>
+    <rect class="box" x="360" y="42" width="140" height="50" rx="8" fill="#E6F1FB" stroke="#378ADD"/>
+    <text class="th" x="430" y="62" text-anchor="middle">右键空白</text>
+    <text class="ts" x="430" y="80" text-anchor="middle">设置 / 透明度 / 启动</text>
+  </g>
+  <g>
+    <rect class="box" x="520" y="42" width="120" height="50" rx="8" fill="#E6F1FB" stroke="#378ADD"/>
+    <text class="th" x="580" y="62" text-anchor="middle">标题栏 ?</text>
+    <text class="ts" x="580" y="80" text-anchor="middle">帮助 / 版本</text>
+  </g>
+
+  <path class="arr" d="M110 92 L110 122"/>
+  <path class="arr" d="M270 92 L270 122"/>
+  <path class="arr" d="M430 92 L430 122"/>
+  <path class="arr" d="M580 92 L580 122"/>
+
+  <text class="th" x="40" y="145">显示分区</text>
+  <rect x="40" y="156" width="600" height="92" rx="12" fill="#F1EFE8" stroke="#B4B2A9" stroke-width="0.5"/>
+  <g>
+    <rect x="58" y="172" width="170" height="60" rx="8" fill="#EAF3DE" stroke="#639922"/>
+    <text class="th" x="143" y="194" text-anchor="middle">自选 / 持仓</text>
+    <text class="ts" x="143" y="214" text-anchor="middle">双标签 · 白灰交替行</text>
+  </g>
+  <g>
+    <rect x="244" y="172" width="170" height="60" rx="8" fill="#EAF3DE" stroke="#639922"/>
+    <text class="th" x="329" y="194" text-anchor="middle">指数分区</text>
+    <text class="ts" x="329" y="214" text-anchor="middle">沪深 / 创业 / 科创</text>
+  </g>
+  <g>
+    <rect x="430" y="172" width="192" height="60" rx="8" fill="#EAF3DE" stroke="#639922"/>
+    <text class="th" x="526" y="194" text-anchor="middle">顶部信息条</text>
+    <text class="ts" x="526" y="214" text-anchor="middle">实时时钟 · 市场状态</text>
+  </g>
+
+  <path class="arr" d="M340 248 L340 280"/>
+
+  <text class="th" x="40" y="303">数据层</text>
+  <rect x="40" y="314" width="600" height="92" rx="12" fill="#F1EFE8" stroke="#B4B2A9" stroke-width="0.5"/>
+  <g>
+    <rect x="58" y="330" width="170" height="60" rx="8" fill="#EEEDFE" stroke="#7F77DD"/>
+    <text class="th" x="143" y="352" text-anchor="middle">行情抓取</text>
+    <text class="ts" x="143" y="372" text-anchor="middle">东方财富 / 新浪</text>
+  </g>
+  <g>
+    <rect x="244" y="330" width="170" height="60" rx="8" fill="#EEEDFE" stroke="#7F77DD"/>
+    <text class="th" x="329" y="352" text-anchor="middle">K线数据</text>
+    <text class="ts" x="329" y="372" text-anchor="middle">日K / 分时</text>
+  </g>
+  <g>
+    <rect x="430" y="330" width="192" height="60" rx="8" fill="#EEEDFE" stroke="#7F77DD"/>
+    <text class="th" x="526" y="352" text-anchor="middle">行情缓存</text>
+    <text class="ts" x="526" y="372" text-anchor="middle">失败时保留上一轮</text>
+  </g>
+
+  <path class="arr" d="M340 406 L340 438"/>
+
+  <text class="th" x="40" y="461">稳定性支撑：单实例唤醒 · 配置备份与恢复 · 异常日志 · 开机启动 · 托盘隐藏</text>
+</svg>
