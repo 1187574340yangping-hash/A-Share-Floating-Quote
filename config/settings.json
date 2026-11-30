@@ -59,5 +59,7 @@
   "window_height": 204,
   "chart_width": 360,
   "chart_height": 220,
-  "last_view": "watchlist"
+  "last_view": "watchlist",
+  "start_with_windows": false,
+  "start_hidden": false
 }

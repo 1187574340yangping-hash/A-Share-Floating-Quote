@@ -5,8 +5,10 @@ __pycache__/
 
 # 打包产物与旧代码备份
 build/
+build-pack/
 dist/
 backups/
+*.exe
 
 # 日志与本机临时文件
 *.log

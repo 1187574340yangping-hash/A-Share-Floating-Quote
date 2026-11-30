@@ -11,26 +11,28 @@ from stock_floater.ui import StockFloaterApp, opacity_from_middle_drag, scale_fr
 from stock_floater.ui import prepare_dialog_for_hidden_layout, reveal_prepared_dialog
 
 
-def _first_render_widget(app: StockFloaterApp):
+def _quote_widgets(app: StockFloaterApp):
     rows = getattr(app, "row_widgets", None)
-    if rows:
-        return rows[0]["root"]
-    return app.row_frames[0]
+    for row in rows:
+        if "price_label" in row and "percent_label" in row:
+            return row
+    raise AssertionError("no quote row found in row_widgets")
+
+
+def _first_render_widget(app: StockFloaterApp):
+    return _quote_widgets(app)["root"]
 
 
 def _first_percent_text(app: StockFloaterApp) -> str:
-    rows = getattr(app, "row_widgets", None)
-    if rows:
-        return rows[0]["percent_label"].cget("text")
-    return app.row_frames[0].grid_slaves(row=0)[0].cget("text")
+    return _quote_widgets(app)["percent_label"].cget("text")
 
 
 class RenderStabilityTests(unittest.TestCase):
     def test_middle_drag_adjusts_opacity_with_bounds(self) -> None:
-        self.assertEqual(opacity_from_middle_drag(0.80, -60), 0.92)
-        self.assertEqual(opacity_from_middle_drag(0.80, 60), 0.68)
+        self.assertEqual(opacity_from_middle_drag(0.80, -60), 0.98)
+        self.assertEqual(opacity_from_middle_drag(0.80, 60), 0.62)
         self.assertEqual(opacity_from_middle_drag(0.98, -60), 1.0)
-        self.assertEqual(opacity_from_middle_drag(0.38, 60), 0.35)
+        self.assertEqual(opacity_from_middle_drag(0.38, 60), 0.2)
 
     def test_corner_drag_adjusts_main_window_scale_with_bounds(self) -> None:
         self.assertEqual(scale_from_corner_drag(0.82, 260, 700, 120, 60, "se"), 1.2)
@@ -71,7 +73,7 @@ class RenderStabilityTests(unittest.TestCase):
                 {},
                 {},
             )
-            row = app.row_widgets[0]
+            row = _quote_widgets(app)
 
             self.assertTrue(row["price_label"].bind("<Button-1>"))
             self.assertTrue(row["percent_label"].bind("<Button-1>"))

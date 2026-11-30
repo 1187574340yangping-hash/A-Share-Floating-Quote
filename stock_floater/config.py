@@ -1,6 +1,8 @@
 import json
 import os
+import shutil
 import sys
+from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -134,6 +136,8 @@ class AppSettings:
     chart_width: int = 360
     chart_height: int = 220
     last_view: str = "watchlist"
+    start_with_windows: bool = False
+    start_hidden: bool = False
 
 
 def normalize_stock_code(code: str) -> str:
@@ -142,21 +146,21 @@ def normalize_stock_code(code: str) -> str:
         return ""
     prefix = clean[:2] if clean[:2] in {"sh", "sz", "bj"} else ""
     raw_code = clean[2:] if prefix else clean
-    if prefix:
-        # Explicit market prefix must be preserved: index codes like sh000001
-        # would otherwise be inferred as sz000001 (a different security).
-        return f"{prefix}{raw_code}"
     if len(raw_code) == 6 and raw_code.isdigit():
-        if raw_code.startswith("5"):
+        # These prefixes unambiguously identify the market, so a contradictory
+        # explicit prefix can be corrected (e.g. sz512010 -> sh512010).
+        if raw_code.startswith(("5", "6", "9")):
             return f"sh{raw_code}"
         if raw_code.startswith(("159", "16", "18")):
             return f"sz{raw_code}"
-        if raw_code.startswith(("6", "9")):
-            return f"sh{raw_code}"
-        if raw_code.startswith(("0", "2", "3")):
-            return f"sz{raw_code}"
         if raw_code.startswith(("4", "8")):
             return f"bj{raw_code}"
+        # 0/2/3 are ambiguous: they can be a Shenzhen stock or a Shanghai
+        # index (sh000001, sh000688). Keep an explicit prefix in that case.
+        if prefix:
+            return f"{prefix}{raw_code}"
+        if raw_code.startswith(("0", "2", "3")):
+            return f"sz{raw_code}"
     if prefix:
         return f"{prefix}{raw_code}"
     return clean
@@ -212,16 +216,82 @@ def _board_from_dict(raw: dict[str, Any]) -> BoardItem:
     )
 
 
+BACKUP_KEEP = 5
+
+
+def _backup_dir() -> Path:
+    return CONFIG_PATH.parent / "backups"
+
+
+def _stamp() -> str:
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _write_settings_file(path: Path, settings: AppSettings) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(path.name + ".tmp")
+    temp_path.write_text(
+        json.dumps(settings_to_dict(settings), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(temp_path, path)
+
+
+def _prune_backups() -> None:
+    backup_dir = _backup_dir()
+    if not backup_dir.exists():
+        return
+    backups = sorted(backup_dir.glob("settings-*.json"), key=lambda item: item.stat().st_mtime, reverse=True)
+    for old in backups[BACKUP_KEEP:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def _recover_from_backup() -> AppSettings | None:
+    backup_dir = _backup_dir()
+    if not backup_dir.exists():
+        return None
+    backups = sorted(backup_dir.glob("settings-*.json"), key=lambda item: item.stat().st_mtime, reverse=True)
+    for backup in backups:
+        try:
+            raw = json.loads(backup.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return settings_from_dict(raw)
+        except (OSError, ValueError, TypeError):
+            continue
+    return None
+
+
+def _quarantine_corrupt_config() -> None:
+    if not CONFIG_PATH.exists():
+        return
+    target = CONFIG_PATH.with_name(f"settings.corrupt-{_stamp()}.json")
+    try:
+        shutil.move(str(CONFIG_PATH), str(target))
+    except OSError:
+        pass
+
+
 def load_settings() -> AppSettings:
     if not CONFIG_PATH.exists():
         return AppSettings()
-
     try:
         raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if not isinstance(raw, dict):
+            raise ValueError("配置根节点必须是对象")
+        return settings_from_dict(raw)
+    except (OSError, ValueError, TypeError):
+        recovered = _recover_from_backup()
+        _quarantine_corrupt_config()
+        if recovered is not None:
+            try:
+                _write_settings_file(CONFIG_PATH, recovered)
+            except OSError:
+                pass
+            return recovered
         return AppSettings()
-
-    return settings_from_dict(raw)
 
 
 def settings_from_dict(raw: dict[str, Any]) -> AppSettings:
@@ -267,6 +337,8 @@ def settings_from_dict(raw: dict[str, Any]) -> AppSettings:
         chart_width=max(240, min(900, _visible_position(raw.get("chart_width"), 360))),
         chart_height=max(147, min(550, _visible_position(raw.get("chart_height"), 220))),
         last_view=normalize_view(raw.get("last_view", "watchlist")),
+        start_with_windows=bool(raw.get("start_with_windows", False)),
+        start_hidden=bool(raw.get("start_hidden", False)),
     )
 
 
@@ -284,10 +356,15 @@ def _visible_position(value: Any, fallback: int) -> int:
 
 def save_settings(settings: AppSettings) -> None:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(
-        json.dumps(settings_to_dict(settings), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    if CONFIG_PATH.exists():
+        backup_dir = _backup_dir()
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.copy2(CONFIG_PATH, backup_dir / f"settings-{_stamp()}.json")
+            _prune_backups()
+        except OSError:
+            pass
+    _write_settings_file(CONFIG_PATH, settings)
 
 
 def settings_to_dict(settings: AppSettings) -> dict[str, Any]:

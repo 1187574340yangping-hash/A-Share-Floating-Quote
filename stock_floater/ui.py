@@ -1,11 +1,12 @@
 import queue
 import sys
 import threading
+import webbrowser
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from .chart_data import (
     ChartTarget,
@@ -29,6 +30,7 @@ from .config import (
     normalize_view,
     save_settings,
 )
+from .diagnostics import LOG_PATH, log_exception
 from .market_data import (
     BoardQuote,
     MARKET_INDICATORS,
@@ -44,11 +46,16 @@ from .windowing import (
     close_wake_event,
     consume_wake_request,
     create_wake_event,
+    is_startup_enabled,
+    set_startup_enabled,
+    startup_command,
     virtual_screen_bounds,
 )
 from .tray import TrayIcon
 
 
+APP_VERSION = "v1.1.3"
+REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
 MAIN_RESIZE_HANDLE = 14
@@ -56,7 +63,7 @@ HIDDEN_DIALOG_X = -32000
 HIDDEN_DIALOG_Y = -32000
 
 BACKDROP_BG = "#0b0d0f"
-TRANSPARENT_KEY = BACKDROP_BG
+TRANSPARENT_KEY = "#010203"
 TITLE_BAND_BG = "#15181d"
 
 # 微信风格标题栏配色
@@ -145,6 +152,7 @@ class StockFloaterApp:
         self.settings = load_settings()
         self.icon_path = self._resource_path("assets/app_icon.ico")
         self.root = tk.Tk()
+        self.root.report_callback_exception = self.report_callback_exception
         self._closing = False
         self._hidden = False
         self._tray = None
@@ -161,7 +169,8 @@ class StockFloaterApp:
         self.root.title("小窗")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", self.settings.always_on_top)
-        self.root.attributes("-alpha", self._window_alpha())
+        self.root.attributes("-transparentcolor", TRANSPARENT_KEY)
+        self.root.attributes("-alpha", 1.0)
         self.root.configure(bg=TRANSPARENT_KEY)
         if self.settings.window_width > 0 and self.settings.window_height > 0:
             self.root.geometry(
@@ -171,6 +180,22 @@ class StockFloaterApp:
         else:
             self.root.geometry(f"+{self.settings.window_x}+{self.settings.window_y}")
         self._apply_window_icon(self.root)
+
+        # Background-only translucency: text stays fully opaque on root, while
+        # this separate backdrop carries the adjustable alpha.
+        self.backdrop = tk.Toplevel(self.root)
+        self.backdrop.overrideredirect(True)
+        self.backdrop.attributes("-topmost", self.settings.always_on_top)
+        try:
+            self.backdrop.attributes("-disabled", True)
+        except tk.TclError:
+            pass
+        self.backdrop.configure(bg=BACKDROP_BG)
+        self.backdrop.geometry(self.root.geometry())
+        try:
+            self.backdrop.lower(self.root)
+        except tk.TclError:
+            pass
 
         self.quote_queue: queue.Queue[
             tuple[dict[str, StockQuote], dict[str, BoardQuote], dict[str, MarketIndicator]]
@@ -232,6 +257,7 @@ class StockFloaterApp:
         self.pin_button = self._create_title_button(
             title_buttons, "📌", self.toggle_topmost, active=self.settings.always_on_top
         )
+        self.help_button = self._create_title_button(title_buttons, "?", self.open_help)
         self._bind_title_drag(self.title_bar)
 
         self.info_bar = tk.Frame(shell, bg=TITLE_BG, height=self._scaled(20))
@@ -301,6 +327,8 @@ class StockFloaterApp:
         self._bind_middle_opacity(self.container)
         self._bind_main_resize(self.container)
 
+        self.startup_var = tk.BooleanVar(value=is_startup_enabled())
+        self.start_hidden_var = tk.BooleanVar(value=self.settings.start_hidden)
         self.menu = tk.Menu(self.root, tearoff=False)
         self.menu.add_command(label="设置", command=self.open_settings)
         self.menu.add_command(label="缩放", command=self.open_scale)
@@ -309,6 +337,12 @@ class StockFloaterApp:
         self.menu.add_command(label="立即刷新", command=self.refresh_quotes)
         self.menu.add_command(label="回到屏幕内", command=self.reset_window_position)
         self.menu.add_command(label="置顶/取消置顶", command=self.toggle_topmost)
+        self.menu.add_separator()
+        self.menu.add_checkbutton(label="开机启动", variable=self.startup_var, command=self.toggle_startup)
+        self.menu.add_checkbutton(
+            label="启动后隐藏到托盘", variable=self.start_hidden_var, command=self.toggle_start_hidden
+        )
+        self.menu.add_command(label="查看异常日志", command=self.open_error_log)
         self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.close)
 
@@ -339,16 +373,70 @@ class StockFloaterApp:
         self._tray_job = self.root.after(100, self._poll_tray)
         create_wake_event()
         self._wake_job = self.root.after(250, self._poll_wake)
+        self._apply_opacity()
         self._sync_backdrop()
 
     def run(self) -> None:
         self._update_clock()
         self.render_rows({})
         self._ensure_root_visible(save=True)
-        if not self._visible_items() and not self._visible_boards():
+        if self.settings.start_hidden:
+            self._hide_on_startup()
+        elif not self._visible_items() and not self._visible_boards():
             self.root.after(300, self.open_settings)
         self.refresh_quotes()
         self.root.mainloop()
+
+    def _hide_on_startup(self) -> None:
+        """Hide to tray on launch when configured; never pop up an error."""
+        try:
+            tray = self._tray
+            if tray is None:
+                tray = TrayIcon(self.icon_path)
+                self._tray = tray
+            if not tray.ensure():
+                return
+            self._hidden = True
+            self.root.withdraw()
+            backdrop = getattr(self, "backdrop", None)
+            if backdrop is not None:
+                backdrop.withdraw()
+        except (OSError, tk.TclError):
+            pass
+
+    def report_callback_exception(self, exc, val, tb) -> None:
+        """Log Tk callback errors to file instead of popping up dialogs."""
+        try:
+            log_exception(exc if exc is not None else type(val), val, tb, "tk")
+        except Exception:
+            pass
+
+    def toggle_startup(self) -> None:
+        enabled = bool(self.startup_var.get())
+        if not set_startup_enabled(enabled, startup_command()):
+            self.startup_var.set(not enabled)
+            messagebox.showerror(
+                "开机启动",
+                "无法修改开机启动设置，请检查系统权限或安全软件限制。",
+                parent=self.root,
+            )
+            return
+        self.settings.start_with_windows = enabled
+        save_settings(self.settings)
+
+    def toggle_start_hidden(self) -> None:
+        self.settings.start_hidden = bool(self.start_hidden_var.get())
+        save_settings(self.settings)
+
+    def open_error_log(self) -> None:
+        path = Path(LOG_PATH)
+        if not path.exists():
+            messagebox.showinfo("异常日志", "暂无异常记录。", parent=self.root)
+            return
+        try:
+            webbrowser.open(path.as_uri())
+        except (OSError, ValueError):
+            messagebox.showinfo("异常日志", f"日志位置：{path}", parent=self.root)
 
     def render_rows(self, quotes: dict[str, StockQuote]) -> None:
         self.render_all_rows(quotes or self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
@@ -562,6 +650,9 @@ class StockFloaterApp:
 
     def _update_render_rows(self, rows: list[dict[str, object]]) -> None:
         for widgets, row_data in zip(self.row_widgets, rows):
+            for widget in widgets.values():
+                if isinstance(widget, tk.Widget):
+                    setattr(widget, "_stock_row_data", row_data)
             kind = row_data["kind"]
             if kind == "summary":
                 base_label = widgets.get("base_label")
@@ -598,9 +689,12 @@ class StockFloaterApp:
                     text=str(row_data["name"]),
                     fg=ROW_FG,
                 )
-                item = row_data.get("item")
-                if isinstance(item, (StockItem, BoardItem, MarketItem)):
-                    name_label.bind("<Button-1>", lambda _event, current=item: self.toggle_name(current))
+                target = row_data.get("chart_target")
+                if isinstance(target, ChartTarget):
+                    name_label.bind(
+                        "<Button-1>",
+                        lambda _event, current=target: self.show_chart(current, "daily"),
+                    )
 
             detail_label = widgets.get("detail_label")
             if isinstance(detail_label, tk.Label):
@@ -778,24 +872,37 @@ class StockFloaterApp:
 
     # ---------------- 单窗口透明度（稳定模式） ----------------
     def _window_alpha(self) -> float:
-        # 0% is kept slightly visible so the window stays clickable.
-        return round(0.2 + 0.8 * max(0.0, min(1.0, self.settings.opacity)), 2)
+        return 1.0
 
     def _apply_opacity(self) -> None:
+        # 0% keeps a faint background so the window remains discoverable.
+        alpha = 0.12 + 0.88 * max(0.0, min(1.0, self.settings.opacity))
         try:
-            self.root.attributes("-alpha", self._window_alpha())
-        except tk.TclError:
+            self.backdrop.attributes("-alpha", round(alpha, 2))
+            self.root.attributes("-alpha", 1.0)
+        except (tk.TclError, AttributeError):
             pass
 
     def _sync_backdrop(self, _event: tk.Event | None = None) -> None:
-        return
+        backdrop = getattr(self, "backdrop", None)
+        if backdrop is None or self._closing:
+            return
+        geometry = self.root.geometry()
+        if self._hidden:
+            backdrop.withdraw()
+            return
+        try:
+            if backdrop.geometry() != geometry:
+                backdrop.geometry(geometry)
+        except tk.TclError:
+            pass
 
     def _on_root_map(self, _event: tk.Event | None = None) -> None:
         if _event is not None and _event.widget is not self.root:
             return
         if self._hidden or self._closing:
             return
-        return
+        self._sync_backdrop()
 
     def toggle_topmost(self) -> None:
         self.settings.always_on_top = not self.settings.always_on_top
@@ -818,6 +925,9 @@ class StockFloaterApp:
             return
         self._hidden = True
         self.root.withdraw()
+        backdrop = getattr(self, "backdrop", None)
+        if backdrop is not None:
+            backdrop.withdraw()
 
     def show_window(self) -> None:
         if self._closing:
@@ -827,6 +937,13 @@ class StockFloaterApp:
         self._ensure_root_visible()
         self.root.lift()
         self.root.focus_force()
+        self._sync_backdrop()
+        backdrop = getattr(self, "backdrop", None)
+        if backdrop is not None:
+            try:
+                backdrop.lower(self.root)
+            except tk.TclError:
+                pass
 
     def _poll_tray(self) -> None:
         if self._closing:
@@ -1382,6 +1499,12 @@ class StockFloaterApp:
         self.render_rows({})
         self.refresh_quotes()
 
+    def toggle_price(self, item: StockItem | BoardItem | MarketItem) -> None:
+        item.price_hidden = not item.price_hidden
+        save_settings(self.settings)
+        self.render_rows({})
+        self.refresh_quotes()
+
     def refresh_quotes(self) -> None:
         self.refresh_job = None
         stock_map: dict[str, tuple[str, str]] = {}
@@ -1542,6 +1665,106 @@ class StockFloaterApp:
             self.drag_moved = True
         self._move_root(window_x + dx, window_y + dy)
 
+    def _row_code(self, item: object) -> str:
+        if isinstance(item, (StockItem, HoldingItem)):
+            return normalize_stock_code(getattr(item, "code", ""))
+        if isinstance(item, BoardItem):
+            return normalize_board_code(getattr(item, "code", ""))
+        if isinstance(item, MarketItem) and getattr(item, "key", "") == "shanghai":
+            return "sh000001"
+        return ""
+
+    @staticmethod
+    def _open_eastmoney(code: str) -> None:
+        webbrowser.open(f"https://quote.eastmoney.com/{code}.html")
+
+    @staticmethod
+    def _open_eastmoney_bar(code: str) -> None:
+        raw = code[2:] if code[:2] in {"sh", "sz", "bj"} else code
+        webbrowser.open(f"https://guba.eastmoney.com/list,{raw}.html")
+
+    def _groups(self) -> list[str]:
+        groups = {
+            item.group.strip()
+            for item in (*self.settings.stocks, *self.settings.boards, *self.settings.markets)
+            if getattr(item, "group", "").strip()
+        }
+        return sorted(groups)
+
+    def _assign_group(self, item: object, group: str) -> None:
+        if not hasattr(item, "group"):
+            return
+        item.group = group.strip()
+        save_settings(self.settings)
+        self.row_layout_signature = None
+        self.render_all_rows(self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
+
+    def _prompt_group(self, item: object) -> None:
+        if not hasattr(item, "group"):
+            return
+        group = simpledialog.askstring(
+            "设置分组", "输入分组名称（留空=默认分组）：", parent=self.root, initialvalue=item.group
+        )
+        if group is None:
+            return
+        self._assign_group(item, group)
+
+    def _remove_group(self, group: str) -> None:
+        if not group:
+            return
+        if not messagebox.askyesno("删除分组", f"确定删除分组「{group}」？分组内标的会移到默认分组。", parent=self.root):
+            return
+        for item in (*self.settings.stocks, *self.settings.boards, *self.settings.markets):
+            if getattr(item, "group", "") == group:
+                item.group = ""
+        save_settings(self.settings)
+        self.row_layout_signature = None
+        self.render_all_rows(self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
+
+    def _show_row_menu(self, event: tk.Event) -> None:
+        row_data = getattr(event.widget, "_stock_row_data", None)
+        if not isinstance(row_data, dict):
+            self.menu.tk_popup(event.x_root, event.y_root)
+            return
+        item = row_data.get("item")
+        target = row_data.get("chart_target")
+        menu = tk.Menu(self.root, tearoff=False)
+
+        if isinstance(target, ChartTarget):
+            menu.add_command(label="打开日K", command=lambda t=target: self.show_chart(t, "daily"))
+            menu.add_command(label="打开分时", command=lambda t=target: self.show_chart(t, "intraday"))
+        code = self._row_code(item)
+        if code:
+            menu.add_separator()
+            menu.add_command(label="东方财富网页版", command=lambda c=code: self._open_eastmoney(c))
+            menu.add_command(label="东方财富股吧", command=lambda c=code: self._open_eastmoney_bar(c))
+        if isinstance(item, (StockItem, BoardItem, MarketItem)):
+            menu.add_separator()
+            menu.add_command(label="设置分组...", command=lambda i=item: self._prompt_group(i))
+            submenu = tk.Menu(menu, tearoff=False)
+            for group in self._groups():
+                submenu.add_command(
+                    label=group or "默认分组",
+                    command=lambda g=group, i=item: self._assign_group(i, g),
+                )
+            submenu.add_separator()
+            submenu.add_command(label="新建分组...", command=lambda i=item: self._prompt_group(i))
+            menu.add_cascade(label="移动到分组", menu=submenu)
+            current_group = getattr(item, "group", "")
+            if current_group:
+                menu.add_command(label=f"删除分组「{current_group}」", command=lambda g=current_group: self._remove_group(g))
+            menu.add_separator()
+            if hasattr(item, "name_hidden"):
+                label = "显示名称" if item.name_hidden else "隐藏名称"
+                menu.add_command(label=label, command=lambda i=item: self.toggle_name(i))
+            if hasattr(item, "price_hidden"):
+                label = "显示价格" if item.price_hidden else "隐藏价格"
+                menu.add_command(label=label, command=lambda i=item: self.toggle_price(i))
+        menu.add_separator()
+        menu.add_command(label="设置", command=self.open_settings)
+        menu.add_command(label="退出", command=self.close)
+        menu.tk_popup(event.x_root, event.y_root)
+
     def finish_right_drag(self, event: tk.Event) -> None:
         if self.drag_moved:
             old_x = self.root.winfo_x()
@@ -1553,7 +1776,7 @@ class StockFloaterApp:
             self.settings.window_y = self.root.winfo_y()
             save_settings(self.settings)
         else:
-            self.menu.tk_popup(event.x_root, event.y_root)
+            self._show_row_menu(event)
         self.drag_start = None
 
     def start_main_resize(self, event: tk.Event) -> str | None:
@@ -1773,6 +1996,46 @@ class StockFloaterApp:
         self.settings.window_y = 80
         self.root.geometry(f"+{self.settings.window_x}+{self.settings.window_y}")
         self._ensure_root_visible(save=True)
+
+    def open_help(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        prepare_dialog_for_hidden_layout(dialog, 420, 330)
+        dialog.title(f"A股盯盘小窗 {APP_VERSION} · 使用说明")
+        dialog.attributes("-topmost", True)
+        dialog.resizable(True, True)
+        self._apply_window_icon(dialog)
+
+        text = tk.Text(dialog, wrap="word", height=13, font=self._font(9))
+        text.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+        guide = (
+            f"A股盯盘小窗 {APP_VERSION}\n\n"
+            "操作指南：\n"
+            "• 左键拖动标题栏移动窗口；拖动四边调整宽高，边缘会显示拉伸光标。\n"
+            "• 顶部标签切换「自选」和「我的持仓」；滚轮在列表任意位置上下滚动。\n"
+            "• 左键点击价格打开日K，点击涨跌幅打开分时图。\n"
+            "• 右键点击任意一行：打开K线、东方财富网页、股吧、设置/移动分组、隐藏名称或价格。\n"
+            "• 右键空白处打开设置、缩放、透明度、开机启动、启动后隐藏到托盘、查看异常日志和退出；双击标题栏退出。\n"
+            "• 最小化/关闭托盘：隐藏到托盘后可从托盘恢复或退出。\n"
+            "• 右键菜单「透明度」可调 0-100%，只改变背景，文字保持清晰。\n\n"
+            "版本说明：\n"
+            "• 持仓总览、标签记忆、指数分区、顶部时钟和市场状态、白灰交替列表。\n"
+            "• 配置自动备份、损坏恢复、异常日志（菜单可查看）和开机启动设置。\n\n"
+        )
+        text.insert("1.0", guide)
+        text.configure(state="disabled")
+
+        link = tk.Label(
+            dialog,
+            text=REPO_URL,
+            fg="#2563eb",
+            font=self._font(8),
+            cursor="hand2",
+        )
+        link.pack(padx=12, pady=(0, 4), anchor="w")
+        link.bind("<Button-1>", lambda _event: webbrowser.open(REPO_URL))
+
+        ttk.Button(dialog, text="关闭", command=dialog.destroy).pack(padx=12, pady=(0, 12), anchor="e")
+        self._place_dialog_near_root(dialog)
 
     def open_opacity(self) -> None:
         dialog = tk.Toplevel(self.root)
@@ -2397,6 +2660,12 @@ class StockFloaterApp:
             self.max_button.configure(text="□")
         self._ensure_root_visible()
         self._save_window_geometry()
+        backdrop = getattr(self, "backdrop", None)
+        if backdrop is not None:
+            try:
+                backdrop.destroy()
+            except tk.TclError:
+                pass
         self.root.destroy()
 
     def _row_bg(self, index: int = 0) -> str:
@@ -2416,7 +2685,14 @@ class StockFloaterApp:
         self.info_bar.configure(height=self._scaled(20))
         self.clock_label.configure(font=self._font(7))
         self.session_label.configure(font=self._font(7))
-        for button in (self.pin_button, self.min_button, self.max_button, self.opacity_button, self.close_button):
+        for button in (
+            self.help_button,
+            self.pin_button,
+            self.min_button,
+            self.max_button,
+            self.opacity_button,
+            self.close_button,
+        ):
             button.configure(font=self._font(9))
         self._update_scroll_region()
         self._sync_backdrop()

@@ -231,3 +231,58 @@ def snap_window_position(
             snapped_x = neighbor.right - window_width
 
     return snapped_x, snapped_y
+
+
+STARTUP_VALUE_NAME = "AStockFloater"
+_STARTUP_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def startup_command() -> str:
+    """Build the registry Run value for the current executable."""
+    executable = Path(sys.executable).resolve()
+    if getattr(sys, "frozen", False):
+        return f'"{executable}"'
+    script = Path(sys.argv[0]).resolve()
+    if script.suffix.lower() == ".py":
+        return f'"{executable}" "{script}"'
+    return f'"{executable}"'
+
+
+def is_startup_enabled(name: str = STARTUP_VALUE_NAME) -> bool:
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _STARTUP_KEY_PATH) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+            return bool(value)
+    except (OSError, ImportError):
+        return False
+
+
+def set_startup_enabled(
+    enabled: bool, command: str, name: str = STARTUP_VALUE_NAME
+) -> bool:
+    """Add or remove this app from the current user's startup items."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            _STARTUP_KEY_PATH,
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            if enabled:
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, command)
+            else:
+                try:
+                    winreg.DeleteValue(key, name)
+                except FileNotFoundError:
+                    pass
+        return True
+    except (OSError, ImportError):
+        return False
