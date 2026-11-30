@@ -8,10 +8,14 @@ from pathlib import Path
 _INSTANCE_MUTEX = None
 _INSTANCE_LOCK_FILE = None
 _WAKE_EVENT = None
-WAKE_EVENT_NAME = "Local\\AStockFloaterWakeEvent"
 _EVENT_MODIFY_STATE = 0x0002
 _SYNCHRONIZE = 0x00100000
 _WAIT_OBJECT_0 = 0x00000000
+# Set ASTOCK_INSTANCE_SUFFIX to run a second copy side by side (tests, debugging).
+_INSTANCE_SUFFIX = os.environ.get("ASTOCK_INSTANCE_SUFFIX", "").strip().replace("\\", "")
+WAKE_EVENT_NAME = (
+    f"Local\\AStockFloaterWakeEvent-{_INSTANCE_SUFFIX}" if _INSTANCE_SUFFIX else "Local\\AStockFloaterWakeEvent"
+)
 
 
 @dataclass(frozen=True)

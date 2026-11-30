@@ -36,6 +36,7 @@ class HoldingItem:
     amount: float = 0.0
     buy_price: float = 0.0
     enabled: bool = True
+    group: str = ""
 
     def has_content(self) -> bool:
         return bool(self.code or self.name)
@@ -202,6 +203,7 @@ def _holding_from_dict(raw: dict[str, Any]) -> HoldingItem:
         amount=_safe_float(raw.get("amount", 0)),
         buy_price=_safe_float(raw.get("buy_price", 0)),
         enabled=bool(raw.get("enabled", True)),
+        group=str(raw.get("group", "")).strip(),
     )
 
 

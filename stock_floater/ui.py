@@ -54,7 +54,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.1.3"
+APP_VERSION = "v1.1.4"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -101,6 +101,8 @@ GROUP_PALETTE = (
     "#82aaff",
 )
 DEFAULT_GROUP_NAME = "个股"
+STOCK_GROUP_NAME = "自选"
+HOLDING_GROUP_NAME = "我的持仓"
 MARKET_GROUP_NAME = "指数"
 BOARD_GROUP_NAME = "板块"
 CHIP_BG = "#e8eaed"
@@ -145,6 +147,26 @@ def reveal_prepared_dialog(dialog: tk.Toplevel) -> None:
         dialog.attributes("-alpha", 1.0)
     except tk.TclError:
         pass
+
+
+def focus_existing_panel(window: tk.Toplevel | None) -> bool:
+    """Bring an already open panel forward instead of opening a duplicate.
+
+    Deliberately avoids focus_force: stealing keyboard focus from whatever the
+    user is typing in is exactly the "popup in front of me" annoyance.
+    """
+    if not isinstance(window, tk.Toplevel):
+        return False
+    try:
+        if not window.winfo_exists():
+            return False
+        reveal_prepared_dialog(window)
+        if window.state() == "iconic":
+            window.deiconify()
+        window.lift()
+        return True
+    except tk.TclError:
+        return False
 
 
 class StockFloaterApp:
@@ -218,6 +240,7 @@ class StockFloaterApp:
         self.last_board_quotes: dict[str, BoardQuote] = {}
         self.last_market_quotes: dict[str, MarketIndicator] = {}
         self.row_layout_signature: tuple | None = None
+        self.panels: dict[str, tk.Toplevel] = {}
         self.chart_popup = ChartPopup(self.root, self.settings, save_settings)
 
         shell = tk.Frame(self.root, bg=TRANSPARENT_KEY)
@@ -380,10 +403,10 @@ class StockFloaterApp:
         self._update_clock()
         self.render_rows({})
         self._ensure_root_visible(save=True)
+        # Never auto-open the settings panel: a popup stealing focus while the
+        # user is working is worse than an empty list showing a hint row.
         if self.settings.start_hidden:
             self._hide_on_startup()
-        elif not self._visible_items() and not self._visible_boards():
-            self.root.after(300, self.open_settings)
         self.refresh_quotes()
         self.root.mainloop()
 
@@ -490,9 +513,9 @@ class StockFloaterApp:
         def group_items(items: list, default_name: str) -> list[tuple[str, list]]:
             grouped: dict[str, list] = {}
             for position, item in enumerate(items, start=1):
-                name = (item.group or default_name).strip() or default_name
-                if isinstance(item, StockItem) and name in {"自选股", "个股"}:
-                    name = "自选"
+                name = (getattr(item, "group", "") or default_name).strip() or default_name
+                if isinstance(item, StockItem) and name in {"自选股", DEFAULT_GROUP_NAME}:
+                    name = STOCK_GROUP_NAME
                 grouped.setdefault(name, []).append((position, item))
             return list(grouped.items())
 
@@ -513,30 +536,43 @@ class StockFloaterApp:
                     "profit_fg": profit_fg,
                 }
             )
-            for position, holding in enumerate(holdings, start=1):
-                row_index += 1
-                holding_key = self._holding_key(holding)
-                quote = quotes.get(holding_key)
-                profit_text, profit_fg, detail_text = self._holding_display(holding, quote)
-                rows.append(
-                    {
-                        "kind": "holding",
-                        "key": f"holding:{position}:{holding_key}",
-                        "index": row_index,
-                        "accent": accent,
-                        "name": holding.name or (quote.name if quote else "") or holding.code,
-                        "price_text": self._holding_price_display(quote),
-                        "percent_text": profit_text,
-                        "percent_fg": profit_fg,
-                        "detail_text": detail_text,
-                        "item": holding,
-                        "chart_target": stock_chart_target(StockItem(holding.code, holding.name), quote),
-                    }
-                )
+            holding_groups = group_items(holdings, HOLDING_GROUP_NAME)
+            holding_index = 0
+            for group_name, members in holding_groups:
+                if group_name != HOLDING_GROUP_NAME:
+                    rows.append(
+                        {
+                            "kind": "section",
+                            "key": f"section:holding:{group_name}",
+                            "text": group_name,
+                            "accent": accent,
+                        }
+                    )
+                for position, holding in members:
+                    row_index += 1
+                    holding_index += 1
+                    holding_key = self._holding_key(holding)
+                    quote = quotes.get(holding_key)
+                    profit_text, profit_fg, detail_text = self._holding_display(holding, quote)
+                    rows.append(
+                        {
+                            "kind": "holding",
+                            "key": f"holding:{position}:{holding_key}",
+                            "index": row_index,
+                            "accent": accent,
+                            "name": holding.name or (quote.name if quote else "") or holding.code,
+                            "price_text": self._holding_price_display(quote),
+                            "percent_text": profit_text,
+                            "percent_fg": profit_fg,
+                            "detail_text": detail_text,
+                            "item": holding,
+                            "chart_target": stock_chart_target(StockItem(holding.code, holding.name), quote),
+                        }
+                    )
         elif show_holdings:
             rows.append({"kind": "empty", "key": "empty:holdings", "text": "右键设置 → 添加持仓"})
 
-        stock_groups = group_items(stocks, "自选")
+        stock_groups = group_items(stocks, STOCK_GROUP_NAME)
         if show_watchlist and not stock_groups:
             accent = next_color()
             rows.append({"kind": "section", "key": "section:stock:自选", "text": "自选", "accent": accent})
@@ -936,7 +972,8 @@ class StockFloaterApp:
         self.root.deiconify()
         self._ensure_root_visible()
         self.root.lift()
-        self.root.focus_force()
+        # No focus_force: restoring the window must not pull the caret out of
+        # whatever the user is currently editing.
         self._sync_backdrop()
         backdrop = getattr(self, "backdrop", None)
         if backdrop is not None:
@@ -1683,21 +1720,26 @@ class StockFloaterApp:
         raw = code[2:] if code[:2] in {"sh", "sz", "bj"} else code
         webbrowser.open(f"https://guba.eastmoney.com/list,{raw}.html")
 
-    def _groups(self) -> list[str]:
+    def _groups(self, default_name: str = "") -> list[str]:
+        """Existing group names for the row kind; the default group always comes first."""
         groups = {
             item.group.strip()
-            for item in (*self.settings.stocks, *self.settings.boards, *self.settings.markets)
+            for item in (*self.settings.stocks, *self.settings.holdings, *self.settings.boards, *self.settings.markets)
             if getattr(item, "group", "").strip()
         }
-        return sorted(groups)
+        groups.discard(default_name)
+        return [name for name in [default_name] if name] + sorted(groups)
+
+    def _refresh_rows(self) -> None:
+        save_settings(self.settings)
+        self.row_layout_signature = None
+        self.render_all_rows(self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
 
     def _assign_group(self, item: object, group: str) -> None:
         if not hasattr(item, "group"):
             return
         item.group = group.strip()
-        save_settings(self.settings)
-        self.row_layout_signature = None
-        self.render_all_rows(self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
+        self._refresh_rows()
 
     def _prompt_group(self, item: object) -> None:
         if not hasattr(item, "group"):
@@ -1714,12 +1756,10 @@ class StockFloaterApp:
             return
         if not messagebox.askyesno("删除分组", f"确定删除分组「{group}」？分组内标的会移到默认分组。", parent=self.root):
             return
-        for item in (*self.settings.stocks, *self.settings.boards, *self.settings.markets):
+        for item in (*self.settings.stocks, *self.settings.holdings, *self.settings.boards, *self.settings.markets):
             if getattr(item, "group", "") == group:
                 item.group = ""
-        save_settings(self.settings)
-        self.row_layout_signature = None
-        self.render_all_rows(self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
+        self._refresh_rows()
 
     def _show_row_menu(self, event: tk.Event) -> None:
         row_data = getattr(event.widget, "_stock_row_data", None)
@@ -1738,21 +1778,23 @@ class StockFloaterApp:
             menu.add_separator()
             menu.add_command(label="东方财富网页版", command=lambda c=code: self._open_eastmoney(c))
             menu.add_command(label="东方财富股吧", command=lambda c=code: self._open_eastmoney_bar(c))
-        if isinstance(item, (StockItem, BoardItem, MarketItem)):
+        if isinstance(item, (StockItem, HoldingItem, BoardItem, MarketItem)) and hasattr(item, "group"):
+            default_name = self._default_group_name(item)
             menu.add_separator()
             menu.add_command(label="设置分组...", command=lambda i=item: self._prompt_group(i))
             submenu = tk.Menu(menu, tearoff=False)
-            for group in self._groups():
+            current = getattr(item, "group", "")
+            for group in self._groups(default_name):
                 submenu.add_command(
-                    label=group or "默认分组",
+                    label=self._group_menu_label(group, current),
                     command=lambda g=group, i=item: self._assign_group(i, g),
                 )
             submenu.add_separator()
             submenu.add_command(label="新建分组...", command=lambda i=item: self._prompt_group(i))
             menu.add_cascade(label="移动到分组", menu=submenu)
-            current_group = getattr(item, "group", "")
-            if current_group:
-                menu.add_command(label=f"删除分组「{current_group}」", command=lambda g=current_group: self._remove_group(g))
+            if current:
+                menu.add_command(label=f"删除分组「{current}」", command=lambda g=current: self._remove_group(g))
+        if isinstance(item, (StockItem, BoardItem, MarketItem)):
             menu.add_separator()
             if hasattr(item, "name_hidden"):
                 label = "显示名称" if item.name_hidden else "隐藏名称"
@@ -1764,6 +1806,20 @@ class StockFloaterApp:
         menu.add_command(label="设置", command=self.open_settings)
         menu.add_command(label="退出", command=self.close)
         menu.tk_popup(event.x_root, event.y_root)
+
+    @staticmethod
+    def _default_group_name(item: object) -> str:
+        if isinstance(item, HoldingItem):
+            return HOLDING_GROUP_NAME
+        if isinstance(item, MarketItem):
+            return MARKET_GROUP_NAME
+        if isinstance(item, BoardItem):
+            return BOARD_GROUP_NAME
+        return STOCK_GROUP_NAME
+
+    def _group_menu_label(self, group: str, current: str) -> str:
+        checked = "● " if group == current else "○ "
+        return f"{checked}{group}"
 
     def finish_right_drag(self, event: tk.Event) -> None:
         if self.drag_moved:
@@ -1998,7 +2054,9 @@ class StockFloaterApp:
         self._ensure_root_visible(save=True)
 
     def open_help(self) -> None:
-        dialog = tk.Toplevel(self.root)
+        dialog = self._open_panel("help")
+        if dialog is None:
+            return
         prepare_dialog_for_hidden_layout(dialog, 420, 330)
         dialog.title(f"A股盯盘小窗 {APP_VERSION} · 使用说明")
         dialog.attributes("-topmost", True)
@@ -2038,8 +2096,9 @@ class StockFloaterApp:
         self._place_dialog_near_root(dialog)
 
     def open_opacity(self) -> None:
-        dialog = tk.Toplevel(self.root)
-        dialog.withdraw()
+        dialog = self._open_panel("opacity")
+        if dialog is None:
+            return
         dialog.title("透明度")
         dialog.attributes("-topmost", True)
         dialog.resizable(False, False)
@@ -2074,8 +2133,9 @@ class StockFloaterApp:
         self._place_dialog_near_root(dialog)
 
     def open_scale(self) -> None:
-        dialog = tk.Toplevel(self.root)
-        dialog.withdraw()
+        dialog = self._open_panel("scale")
+        if dialog is None:
+            return
         dialog.title("缩放")
         dialog.attributes("-topmost", True)
         dialog.resizable(False, False)
@@ -2098,7 +2158,9 @@ class StockFloaterApp:
         self._place_dialog_near_root(dialog)
 
     def open_settings(self) -> None:
-        dialog = tk.Toplevel(self.root)
+        dialog = self._open_panel("settings")
+        if dialog is None:
+            return
         prepare_dialog_for_hidden_layout(dialog, 960, 720)
         dialog.title("设置")
         dialog.attributes("-topmost", True)
@@ -2298,8 +2360,11 @@ class StockFloaterApp:
             label(row, "买入价").grid(row=0, column=6, sticky="w", padx=(0, 4))
             buy_price_var = tk.StringVar(value=(f"{item.buy_price:g}" if item.buy_price else ""))
             text_entry(row, buy_price_var, 10).grid(row=0, column=7, padx=(0, 10))
+            label(row, "分组").grid(row=0, column=8, sticky="w", padx=(0, 4))
+            group_var = tk.StringVar(value=item.group)
+            text_entry(row, group_var, 10).grid(row=0, column=9, padx=(0, 10))
             enabled_var = tk.BooleanVar(value=item.enabled)
-            check(row, "显示", enabled_var).grid(row=0, column=8, padx=(0, 8), sticky="w")
+            check(row, "显示", enabled_var).grid(row=0, column=10, padx=(0, 8), sticky="w")
             entry = {
                 "row": row,
                 "index_label": index_label,
@@ -2307,6 +2372,7 @@ class StockFloaterApp:
                 "name": name_var,
                 "amount": amount_var,
                 "buy_price": buy_price_var,
+                "group": group_var,
                 "enabled": enabled_var,
                 "removed": False,
             }
@@ -2317,7 +2383,7 @@ class StockFloaterApp:
                 relabel_rows(holding_entries)
                 schedule_settings_resize()
 
-            button(row, "删除", remove_row, width=5).grid(row=0, column=9, sticky="e")
+            button(row, "删除", remove_row, width=5).grid(row=0, column=11, sticky="e")
             holding_entries.append(entry)
             relabel_rows(holding_entries)
             schedule_settings_resize()
@@ -2494,6 +2560,7 @@ class StockFloaterApp:
                     amount=amount,
                     buy_price=buy_price,
                     enabled=entry["enabled"].get(),
+                    group=entry["group"].get().strip(),
                 )
                 if item.has_content():
                     if amount <= 0 or buy_price <= 0:
@@ -2713,6 +2780,22 @@ class StockFloaterApp:
             except tk.TclError:
                 pass
 
+    def _open_panel(self, key: str) -> tk.Toplevel | None:
+        """Return a fresh panel window, or None when an existing one was reused."""
+        if focus_existing_panel(self.panels.get(key)):
+            return None
+        dialog = tk.Toplevel(self.root)
+        dialog.withdraw()
+        self.panels[key] = dialog
+
+        def _forget() -> None:
+            if self.panels.get(key) is dialog:
+                self.panels.pop(key, None)
+
+        dialog.bind("<Destroy>", lambda event: _forget() if event.widget is dialog else None, add="+")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy(), add="+")
+        return dialog
+
     def _place_dialog_near_root(self, dialog: tk.Toplevel) -> None:
         self._ensure_root_visible(save=True)
         self.root.update_idletasks()
@@ -2738,7 +2821,12 @@ class StockFloaterApp:
         dialog.update_idletasks()
         reveal_prepared_dialog(dialog)
         dialog.lift()
-        dialog.focus_force()
+        if self.root.focus_displayof() is not None:
+            # Only take keyboard focus when this app already owns it.
+            try:
+                dialog.focus_set()
+            except tk.TclError:
+                pass
 
     def _ensure_root_visible(self, save: bool = False) -> None:
         self.root.update_idletasks()

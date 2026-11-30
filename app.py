@@ -25,7 +25,11 @@ from stock_floater.windowing import (
 
 setup_exception_logging()
 enable_windows_dpi_awareness()
-if not acquire_single_instance("Local\\AStockFloaterSingleInstance"):
+_instance_suffix = os.environ.get("ASTOCK_INSTANCE_SUFFIX", "").strip().replace("\\", "")
+_instance_name = "Local\\AStockFloaterSingleInstance"
+if _instance_suffix:
+    _instance_name = f"{_instance_name}-{_instance_suffix}"
+if not acquire_single_instance(_instance_name):
     # A second launch should bring the existing window back, not silently exit.
     signal_existing_instance()
     sys.exit(0)
