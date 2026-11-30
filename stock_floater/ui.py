@@ -82,7 +82,7 @@ RESIZE_CURSORS = {
     "ws": "size_ne_sw",
 }
 RESIZE_CURSOR_VALUES = frozenset(RESIZE_CURSORS.values()) | {"sizing"}
-OPACITY_LEVELS = (1.0, 0.85, 0.7, 0.55, 0.4)
+OPACITY_LEVELS = (1.0, 0.8, 0.6, 0.4, 0.2)
 GROUP_PALETTE = (
     "#4ea1ff",
     "#f5a623",
@@ -98,10 +98,14 @@ MARKET_GROUP_NAME = "指数"
 BOARD_GROUP_NAME = "板块"
 CHIP_BG = "#e8eaed"
 CHIP_FG = "#3c4043"
+ROW_BG_A = "#ffffff"
+ROW_BG_B = "#f1f4f8"
+ROW_FG = "#1f2329"
+ROW_MUTED_FG = "#6b7280"
 
 
 def opacity_from_middle_drag(start_opacity: float, dy: int) -> float:
-    return round(max(0.35, min(1.0, start_opacity - dy * 0.002)), 2)
+    return round(max(0.0, min(1.0, start_opacity - dy * 0.003)), 2)
 
 
 def scale_from_corner_drag(
@@ -264,14 +268,25 @@ class StockFloaterApp:
         self.holdings_tab = self._create_view_tab(self.view_tabs, "我的持仓", "holdings")
         self._update_view_tabs()
 
-        self.canvas = tk.Canvas(body, bg=TRANSPARENT_KEY, highlightthickness=0, bd=0)
+        self.canvas = tk.Canvas(body, bg=ROW_BG_B, highlightthickness=0, bd=0)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        try:
+            scroll_style = ttk.Style(self.root)
+            scroll_style.configure(
+                "Vertical.TScrollbar",
+                background="#8a94a0",
+                troughcolor="#e9edf2",
+                bordercolor="#e9edf2",
+                arrowcolor="#4b5563",
+            )
+        except tk.TclError:
+            pass
         self.canvas.configure(yscrollcommand=self._on_scrollbar)
 
         self.container = tk.Frame(
             self.canvas,
-            bg=TRANSPARENT_KEY,
+            bg=ROW_BG_B,
             padx=self._scaled(6),
             pady=self._scaled(4),
         )
@@ -281,6 +296,8 @@ class StockFloaterApp:
         self.container.bind("<Configure>", self._on_container_configure)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self.container.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        self.view_tabs.bind("<MouseWheel>", self._on_mousewheel, add="+")
         self._bind_middle_opacity(self.container)
         self._bind_main_resize(self.container)
 
@@ -579,7 +596,7 @@ class StockFloaterApp:
                 self._configure_label(
                     name_label,
                     text=str(row_data["name"]),
-                    fg="#bcd2e8" if len(str(row_data["name"])) <= 2 else "#e6ebf0",
+                    fg=ROW_FG,
                 )
                 item = row_data.get("item")
                 if isinstance(item, (StockItem, BoardItem, MarketItem)):
@@ -614,6 +631,7 @@ class StockFloaterApp:
         widget.bind("<ButtonPress-3>", self.start_right_drag)
         widget.bind("<B3-Motion>", self.on_right_drag)
         widget.bind("<ButtonRelease-3>", self.finish_right_drag)
+        widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
         self._bind_middle_opacity(widget)
         self._bind_main_resize(widget)
 
@@ -760,7 +778,8 @@ class StockFloaterApp:
 
     # ---------------- 单窗口透明度（稳定模式） ----------------
     def _window_alpha(self) -> float:
-        return round(0.88 + 0.12 * max(0.0, min(1.0, self.settings.opacity)), 2)
+        # 0% is kept slightly visible so the window stays clickable.
+        return round(0.2 + 0.8 * max(0.0, min(1.0, self.settings.opacity)), 2)
 
     def _apply_opacity(self) -> None:
         try:
@@ -911,19 +930,22 @@ class StockFloaterApp:
         self._update_scroll_region()
 
     def _max_body_height(self) -> int:
+        window_height = max(1, self.root.winfo_height())
         if self._maximized:
-            title_height = max(1, self.title_bar.winfo_height())
-            return max(
-                self._scaled(200),
-                self.root.winfo_height() - title_height - MAXIMIZED_BODY_MARGIN,
+            chrome = (
+                max(1, self.title_bar.winfo_height())
+                + max(1, self.info_bar.winfo_height())
+                + MAXIMIZED_BODY_MARGIN
             )
-        window_height = self.settings.window_height
-        if window_height and window_height >= 120:
-            title_height = max(1, self.title_bar.winfo_height())
-            return max(
-                self._scaled(120),
-                window_height - title_height - 16,
-            )
+            return max(self._scaled(200), window_height - chrome)
+        chrome = (
+            max(1, self.title_bar.winfo_height())
+            + max(1, self.info_bar.winfo_height())
+            + max(1, self.view_tabs.winfo_height())
+            + 18
+        )
+        if window_height >= 120:
+            return max(self._scaled(120), window_height - chrome)
         return self._scaled(DEFAULT_MAX_BODY_HEIGHT)
 
     def _update_scroll_region(self) -> None:
@@ -1025,7 +1047,7 @@ class StockFloaterApp:
         accent = str(row_data.get("accent", "#8f8f8f"))
         canvas = tk.Canvas(
             self.container,
-            bg=TRANSPARENT_KEY,
+            bg=ROW_BG_B,
             highlightthickness=0,
             bd=0,
             height=self._scaled(20),
@@ -1043,7 +1065,8 @@ class StockFloaterApp:
 
     def _create_quote_row(self, row_data: dict[str, object]) -> dict[str, object]:
         price_text = str(row_data["price_text"])
-        row = tk.Frame(self.container, bg=TRANSPARENT_KEY)
+        row_bg = self._row_bg(row_data.get("index", 0))
+        row = tk.Frame(self.container, bg=row_bg)
         row.pack(anchor="w", fill="x", pady=self._scaled(1))
         accent = str(row_data.get("accent", "#4ea1ff"))
         accent_bar = tk.Frame(row, bg=accent, width=self._scaled(4))
@@ -1051,8 +1074,8 @@ class StockFloaterApp:
         index_label = tk.Label(
             row,
             text=str(row_data.get("index", "")),
-            fg="#9aa4ad",
-            bg=TRANSPARENT_KEY,
+            fg=ROW_MUTED_FG,
+            bg=row_bg,
             font=self._font(8, "Consolas"),
             width=2,
             anchor="e",
@@ -1067,8 +1090,8 @@ class StockFloaterApp:
         name_label = tk.Label(
             row,
             text=str(row_data["name"]),
-            fg="#bcd2e8" if len(str(row_data["name"])) <= 2 else "#e6ebf0",
-            bg=TRANSPARENT_KEY,
+            fg=ROW_FG,
+            bg=row_bg,
             font=self._font(9),
             cursor="hand2",
         )
@@ -1089,8 +1112,8 @@ class StockFloaterApp:
             detail_label = tk.Label(
                 row,
                 text=detail_text,
-                fg="#9aa4ad",
-                bg=TRANSPARENT_KEY,
+                fg=ROW_MUTED_FG,
+                bg=row_bg,
                 font=self._font(7, "Consolas"),
                 anchor="w",
             )
@@ -1101,8 +1124,8 @@ class StockFloaterApp:
             price_label = tk.Label(
                 row,
                 text=price_text,
-                fg="#c9d1d8",
-                bg=TRANSPARENT_KEY,
+                fg=ROW_FG,
+                bg=row_bg,
                 font=self._font(8, "Consolas"),
                 width=7,
                 anchor="e",
@@ -1117,7 +1140,7 @@ class StockFloaterApp:
             row,
             text=str(row_data["percent_text"]),
             fg=str(row_data["percent_fg"]),
-            bg=TRANSPARENT_KEY,
+            bg=row_bg,
             font=self._font(9, "Consolas", "bold"),
             width=8,
             anchor="e",
@@ -1130,7 +1153,8 @@ class StockFloaterApp:
 
     def _create_market_row(self, row_data: dict[str, object]) -> dict[str, object]:
         price_text = str(row_data["price_text"])
-        row = tk.Frame(self.container, bg=TRANSPARENT_KEY)
+        row_bg = self._row_bg(row_data.get("index", 0))
+        row = tk.Frame(self.container, bg=row_bg)
         row.pack(anchor="w", fill="x", pady=self._scaled(1))
         accent = str(row_data.get("accent", "#f5a623"))
         accent_bar = tk.Frame(row, bg=accent, width=self._scaled(4))
@@ -1138,8 +1162,8 @@ class StockFloaterApp:
         index_label = tk.Label(
             row,
             text=str(row_data.get("index", "")),
-            fg="#9aa4ad",
-            bg=TRANSPARENT_KEY,
+            fg=ROW_MUTED_FG,
+            bg=row_bg,
             font=self._font(8, "Consolas"),
             width=2,
             anchor="e",
@@ -1154,8 +1178,8 @@ class StockFloaterApp:
         name_label = tk.Label(
             row,
             text=str(row_data["name"]),
-            fg="#e6ebf0",
-            bg=TRANSPARENT_KEY,
+            fg=ROW_FG,
+            bg=row_bg,
             font=self._font(9),
         )
         name_label.grid(row=0, column=2, sticky="w", padx=(0, self._scaled(8)))
@@ -1171,8 +1195,8 @@ class StockFloaterApp:
             price_label = tk.Label(
                 row,
                 text=price_text,
-                fg="#c9d1d8",
-                bg=TRANSPARENT_KEY,
+                fg=ROW_FG,
+                bg=row_bg,
                 font=self._font(8, "Consolas"),
                 width=7,
                 anchor="e",
@@ -1187,7 +1211,7 @@ class StockFloaterApp:
             row,
             text=str(row_data["percent_text"]),
             fg=str(row_data["percent_fg"]),
-            bg=TRANSPARENT_KEY,
+            bg=row_bg,
             font=self._font(9, "Consolas", "bold"),
             width=8,
             anchor="e",
@@ -1199,13 +1223,14 @@ class StockFloaterApp:
         return widgets
 
     def _create_summary_row(self, row_data: dict[str, object]) -> dict[str, object]:
-        row = tk.Frame(self.container, bg=TRANSPARENT_KEY)
+        row_bg = self._row_bg(row_data.get("index", 1))
+        row = tk.Frame(self.container, bg=row_bg)
         row.pack(anchor="w", fill="x", pady=self._scaled(2))
         base_label = tk.Label(
             row,
             text=str(row_data.get("base_text", "")),
-            fg="#9aa4ad",
-            bg=TRANSPARENT_KEY,
+            fg=ROW_MUTED_FG,
+            bg=row_bg,
             font=self._font(7, "Consolas"),
             anchor="w",
         )
@@ -1214,7 +1239,7 @@ class StockFloaterApp:
             row,
             text=str(row_data.get("profit_text", "")),
             fg=str(row_data.get("profit_fg", "#9fa5a9")),
-            bg=TRANSPARENT_KEY,
+            bg=row_bg,
             font=self._font(9, "Consolas", "bold"),
             anchor="w",
         )
@@ -1228,8 +1253,8 @@ class StockFloaterApp:
         label = tk.Label(
             self.container,
             text=str(row_data["text"]),
-            fg="#e6ebf0",
-            bg=TRANSPARENT_KEY,
+            fg=ROW_FG,
+            bg=ROW_BG_A,
             font=self._font(9),
             padx=self._scaled(10),
             pady=self._scaled(6),
@@ -1756,18 +1781,33 @@ class StockFloaterApp:
         dialog.attributes("-topmost", True)
         dialog.resizable(False, False)
         self._apply_window_icon(dialog)
-        value = tk.DoubleVar(value=self.settings.opacity)
+        value = tk.DoubleVar(value=round(self.settings.opacity * 100))
+        readout = ttk.Label(dialog, text=f"{int(round(value.get()))}%")
 
-        ttk.Label(dialog, text="透明度").pack(padx=14, pady=(12, 4))
-        scale = ttk.Scale(dialog, from_=0.35, to=1.0, orient="horizontal", variable=value)
+        ttk.Label(dialog, text="不透明度（仅背景，0% = 最透明）").pack(padx=14, pady=(12, 4))
+
+        def on_change(_event: object = None) -> None:
+            percent = int(round(value.get()))
+            readout.configure(text=f"{percent}%")
+            self.settings.opacity = percent / 100
+            self._apply_opacity()
+
+        scale = ttk.Scale(
+            dialog,
+            from_=0,
+            to=100,
+            orient="horizontal",
+            variable=value,
+            command=on_change,
+        )
         scale.pack(padx=14, pady=6, fill="x")
+        readout.pack(pady=(0, 4))
 
         def apply_opacity() -> None:
-            self.settings.opacity = round(value.get(), 2)
-            self._apply_opacity()
+            on_change()
             save_settings(self.settings)
 
-        ttk.Button(dialog, text="应用", command=apply_opacity).pack(padx=14, pady=(6, 12))
+        ttk.Button(dialog, text="完成", command=apply_opacity).pack(padx=14, pady=(6, 12))
         self._place_dialog_near_root(dialog)
 
     def open_scale(self) -> None:
@@ -2359,8 +2399,11 @@ class StockFloaterApp:
         self._save_window_geometry()
         self.root.destroy()
 
+    def _row_bg(self, index: int = 0) -> str:
+        return ROW_BG_A if int(index) % 2 else ROW_BG_B
+
     def _font(self, size: int, family: str = "Microsoft YaHei UI", weight: str = "normal") -> tuple[str, int, str]:
-        return (family, max(7, self._scaled(size)), weight)
+        return (family, max(8, self._scaled(size) + 1), weight)
 
     def _scaled(self, value: int) -> int:
         return max(1, round(value * self.settings.scale))

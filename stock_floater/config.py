@@ -71,6 +71,12 @@ MARKET_KEY_ALIASES = {
     "上证": "shanghai",
     "上证指数": "shanghai",
     "沪指": "shanghai",
+    "深证成指": "sz399001",
+    "深成指": "sz399001",
+    "创业板指": "cyb",
+    "创业板": "cyb",
+    "科创50": "kc50",
+    "北证50": "bj50",
 }
 
 
@@ -117,8 +123,8 @@ class AppSettings:
     show_brent: bool = True
     show_nasdaq: bool = True
     show_shanghai: bool = True
-    opacity: float = 0.88
-    scale: float = 0.82
+    opacity: float = 1.0
+    scale: float = 1.0
     always_on_top: bool = True
     refresh_seconds: int = 2
     window_x: int = 80
@@ -250,8 +256,8 @@ def settings_from_dict(raw: dict[str, Any]) -> AppSettings:
         show_brent=show_flags["brent"],
         show_nasdaq=show_flags["nasdaq"],
         show_shanghai=show_flags["shanghai"],
-        opacity=max(0.35, min(1.0, float(raw.get("opacity", 0.88)))),
-        scale=max(0.5, min(1.8, float(raw.get("scale", 0.82)))),
+        opacity=max(0.0, min(1.0, float(raw.get("opacity", 1.0)))),
+        scale=max(0.7, min(1.8, float(raw.get("scale", 1.0)))),
         always_on_top=bool(raw.get("always_on_top", True)),
         refresh_seconds=max(1, int(raw.get("refresh_seconds", 2))),
         window_x=_visible_position(raw.get("window_x"), DEFAULT_WINDOW_X),

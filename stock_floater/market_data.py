@@ -51,7 +51,11 @@ MARKET_INDICATORS = {
     "gold": ("黄金", "hf_XAU", "sina"),
     "brent": ("布伦特原油", "B00Y", "commodity"),
     "nasdaq": ("纳指", "gb_ixic", "sina"),
-    "shanghai": ("上证", "s_sh000001", "sina"),
+    "shanghai": ("上证指数", "s_sh000001", "sina"),
+    "sz399001": ("深证成指", "s_sz399001", "sina"),
+    "cyb": ("创业板指", "s_sz399006", "sina"),
+    "kc50": ("科创50", "s_sh000688", "sina"),
+    "bj50": ("北证50", "s_bj899050", "sina"),
 }
 
 
@@ -241,10 +245,11 @@ def _parse_sina_market_data(key: str, symbol: str, values: list[str]) -> MarketI
         percent = _safe_float(values[2]) if len(values) > 2 else None
         return MarketIndicator(key, "纳指", percent, price)
 
-    if symbol == "s_sh000001":
+    if symbol.startswith("s_"):
+        # Sina simplified index format: name, price, change, percent, volume, amount.
         price = _safe_float(values[1]) if len(values) > 1 else None
         percent = _safe_float(values[3]) if len(values) > 3 else None
-        return MarketIndicator(key, "上证", percent, price)
+        return MarketIndicator(key, label, percent, price)
 
     return MarketIndicator(key, label, None, None, "行情格式未知")
 

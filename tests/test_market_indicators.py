@@ -53,6 +53,19 @@ class MarketIndicatorTests(unittest.TestCase):
         self.assertEqual(shanghai.price, 4043.6432)
         self.assertEqual(shanghai.percent, 0.37)
 
+    def test_parse_sina_index_indicators(self) -> None:
+        cases = [
+            ("sz399001", "s_sz399001", ["深证成指", "11153.74", "339.718", "3.14"]),
+            ("cyb", "s_sz399006", ["创业板指", "2542.18", "98.217", "4.02"]),
+            ("kc50", "s_sh000688", ["科创50", "1422.0011", "75.7467", "5.63"]),
+            ("bj50", "s_bj899050", ["北证50", "894.694", "42.908", "5.037"]),
+        ]
+        for key, symbol, values in cases:
+            quote = _parse_sina_market_data(key, symbol, values)
+            self.assertEqual(quote.price, float(values[1]))
+            self.assertEqual(quote.percent, float(values[3]))
+            self.assertFalse(quote.error)
+
     def test_parse_eastmoney_ulist_data_reads_brent_contract_percent(self) -> None:
         brent = _parse_eastmoney_ulist_data(
             "brent",
