@@ -7,6 +7,11 @@ from pathlib import Path
 
 _INSTANCE_MUTEX = None
 _INSTANCE_LOCK_FILE = None
+_WAKE_EVENT = None
+WAKE_EVENT_NAME = "Local\\AStockFloaterWakeEvent"
+_EVENT_MODIFY_STATE = 0x0002
+_SYNCHRONIZE = 0x00100000
+_WAIT_OBJECT_0 = 0x00000000
 
 
 @dataclass(frozen=True)
@@ -69,6 +74,87 @@ def acquire_single_instance(name: str) -> bool:
     except (AttributeError, OSError):
         return True
     return True
+
+
+def _kernel32():
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.OpenEventW.restype = wintypes.HANDLE
+    kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+    kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.SetEvent.restype = wintypes.BOOL
+    kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+    kernel32.ResetEvent.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def create_wake_event() -> bool:
+    """Create the named event used by a second launch to wake this instance."""
+    global _WAKE_EVENT
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        kernel32 = _kernel32()
+        handle = kernel32.OpenEventW(_EVENT_MODIFY_STATE | _SYNCHRONIZE, False, WAKE_EVENT_NAME)
+        if not handle:
+            handle = kernel32.CreateEventW(None, True, False, WAKE_EVENT_NAME)
+        if not handle:
+            return False
+        kernel32.ResetEvent(handle)
+        _WAKE_EVENT = handle
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+def signal_existing_instance() -> bool:
+    """Ask the already-running instance to restore and focus its window."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        kernel32 = _kernel32()
+        handle = kernel32.OpenEventW(_EVENT_MODIFY_STATE, False, WAKE_EVENT_NAME)
+        if not handle:
+            handle = kernel32.CreateEventW(None, True, False, WAKE_EVENT_NAME)
+        if not handle:
+            return False
+        kernel32.SetEvent(handle)
+        kernel32.CloseHandle(handle)
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+def consume_wake_request() -> bool:
+    global _WAKE_EVENT
+    if not _WAKE_EVENT:
+        return False
+    try:
+        kernel32 = _kernel32()
+        if kernel32.WaitForSingleObject(_WAKE_EVENT, 0) != _WAIT_OBJECT_0:
+            return False
+        kernel32.ResetEvent(_WAKE_EVENT)
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+def close_wake_event() -> None:
+    global _WAKE_EVENT
+    if not _WAKE_EVENT:
+        return
+    try:
+        _kernel32().CloseHandle(_WAKE_EVENT)
+    except (AttributeError, OSError):
+        pass
+    _WAKE_EVENT = None
 
 
 def virtual_screen_bounds(root) -> Rect:

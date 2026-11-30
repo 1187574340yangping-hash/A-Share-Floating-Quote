@@ -15,11 +15,17 @@ if TCL_DIR.exists():
 if TK_DIR.exists():
     os.environ.setdefault("TK_LIBRARY", str(TK_DIR))
 
-from stock_floater.windowing import acquire_single_instance, enable_windows_dpi_awareness
+from stock_floater.windowing import (
+    acquire_single_instance,
+    enable_windows_dpi_awareness,
+    signal_existing_instance,
+)
 
 
 enable_windows_dpi_awareness()
 if not acquire_single_instance("Local\\AStockFloaterSingleInstance"):
+    # A second launch should bring the existing window back, not silently exit.
+    signal_existing_instance()
     sys.exit(0)
 
 from stock_floater.ui import StockFloaterApp

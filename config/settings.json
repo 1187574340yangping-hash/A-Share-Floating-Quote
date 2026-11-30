@@ -3,32 +3,61 @@
     {
       "code": "sh601899",
       "name": "紫金矿业",
-      "name_hidden": true,
-      "price_hidden": false
-    },
-    {
-      "code": "sh600988",
-      "name": "赤峰黄金",
-      "name_hidden": true,
-      "price_hidden": false
-    },
-    {
-      "code": "sz000630",
-      "name": "铜陵有色",
-      "name_hidden": true,
-      "price_hidden": false
+      "enabled": true,
+      "name_hidden": false,
+      "price_hidden": false,
+      "group": "自选股"
     }
   ],
+  "holdings": [],
   "boards": [],
+  "markets": [
+    {
+      "key": "gold",
+      "name": "黄金",
+      "enabled": true,
+      "name_hidden": false,
+      "price_hidden": false,
+      "group": "自选指数"
+    },
+    {
+      "key": "brent",
+      "name": "布伦特原油",
+      "enabled": true,
+      "name_hidden": false,
+      "price_hidden": false,
+      "group": "自选指数"
+    },
+    {
+      "key": "nasdaq",
+      "name": "纳指",
+      "enabled": true,
+      "name_hidden": false,
+      "price_hidden": false,
+      "group": "自选指数"
+    },
+    {
+      "key": "shanghai",
+      "name": "上证",
+      "enabled": true,
+      "name_hidden": false,
+      "price_hidden": false,
+      "group": "自选指数"
+    }
+  ],
   "show_gold": true,
   "show_brent": true,
   "show_nasdaq": true,
   "show_shanghai": true,
-  "opacity": 0.53,
+  "opacity": 0.88,
   "scale": 0.82,
-  "refresh_seconds": 1,
-  "window_x": 2724,
-  "window_y": 1559,
+  "always_on_top": true,
+  "refresh_seconds": 2,
+  "window_x": 80,
+  "window_y": 80,
+  "window_width": 378,
+  "window_height": 204,
   "chart_width": 360,
-  "chart_height": 220
+  "chart_height": 220,
+  "last_view": "watchlist"
 }

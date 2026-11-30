@@ -17,12 +17,16 @@ from .chart_popup import ChartPopup
 from .config import (
     AppSettings,
     BoardItem,
+    HoldingItem,
+    MarketItem,
     StockItem,
     export_settings,
     import_settings,
     load_settings,
     normalize_board_code,
+    normalize_market_key,
     normalize_stock_code,
+    normalize_view,
     save_settings,
 )
 from .market_data import (
@@ -35,7 +39,14 @@ from .market_data import (
     fetch_stock_quotes,
 )
 from .quote_cache import merge_quotes_with_cache
-from .windowing import clamp_window_position, virtual_screen_bounds
+from .windowing import (
+    clamp_window_position,
+    close_wake_event,
+    consume_wake_request,
+    create_wake_event,
+    virtual_screen_bounds,
+)
+from .tray import TrayIcon
 
 
 MIN_MAIN_SCALE = 0.5
@@ -43,6 +54,50 @@ MAX_MAIN_SCALE = 1.8
 MAIN_RESIZE_HANDLE = 14
 HIDDEN_DIALOG_X = -32000
 HIDDEN_DIALOG_Y = -32000
+
+BACKDROP_BG = "#0b0d0f"
+TRANSPARENT_KEY = BACKDROP_BG
+TITLE_BAND_BG = "#15181d"
+
+# 微信风格标题栏配色
+TITLE_BG = TRANSPARENT_KEY
+TITLE_FG = "#e6ebf0"
+TITLE_BUTTON_TEXT = "#d9e0e6"
+TITLE_BUTTON_HOVER = "#2b313a"
+CLOSE_HOVER = "#e81123"
+PIN_ACTIVE_FG = "#4ea1ff"
+DEFAULT_MAX_BODY_HEIGHT = 420
+MAXIMIZED_BODY_MARGIN = 56
+RESIZE_EDGE = 8
+RESIZE_CURSORS = {
+    "w": "sb_h_double_arrow",
+    "e": "sb_h_double_arrow",
+    "n": "sb_v_double_arrow",
+    "s": "sb_v_double_arrow",
+    "nw": "size_nw_se",
+    "se": "size_nw_se",
+    "ne": "size_ne_sw",
+    "sw": "size_ne_sw",
+    "wn": "size_nw_se",
+    "ws": "size_ne_sw",
+}
+RESIZE_CURSOR_VALUES = frozenset(RESIZE_CURSORS.values()) | {"sizing"}
+OPACITY_LEVELS = (1.0, 0.85, 0.7, 0.55, 0.4)
+GROUP_PALETTE = (
+    "#4ea1ff",
+    "#f5a623",
+    "#7ed321",
+    "#c07af4",
+    "#ff6b81",
+    "#2dd4bf",
+    "#ffb74d",
+    "#82aaff",
+)
+DEFAULT_GROUP_NAME = "个股"
+MARKET_GROUP_NAME = "指数"
+BOARD_GROUP_NAME = "板块"
+CHIP_BG = "#e8eaed"
+CHIP_FG = "#3c4043"
 
 
 def opacity_from_middle_drag(start_opacity: float, dy: int) -> float:
@@ -86,12 +141,30 @@ class StockFloaterApp:
         self.settings = load_settings()
         self.icon_path = self._resource_path("assets/app_icon.ico")
         self.root = tk.Tk()
+        self._closing = False
+        self._hidden = False
+        self._tray = None
+        self._tray_job = None
+        self._wake_job = None
+        self._backdrop_geometry = None
+        self._backdrop_band_height = None
+        self._active_view = normalize_view(getattr(self.settings, "last_view", "watchlist"))
+        self._last_quote_update: datetime | None = None
+        self._quote_failed = False
+        self._drag_job: str | None = None
+        self._pending_drag_position: tuple[int, int] | None = None
         self.root.title("小窗")
         self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", self.settings.opacity)
-        self.root.configure(bg="#0b0d0f")
-        self.root.geometry(f"+{self.settings.window_x}+{self.settings.window_y}")
+        self.root.attributes("-topmost", self.settings.always_on_top)
+        self.root.attributes("-alpha", self._window_alpha())
+        self.root.configure(bg=TRANSPARENT_KEY)
+        if self.settings.window_width > 0 and self.settings.window_height > 0:
+            self.root.geometry(
+                f"{self.settings.window_width}x{self.settings.window_height}"
+                f"+{self.settings.window_x}+{self.settings.window_y}"
+            )
+        else:
+            self.root.geometry(f"+{self.settings.window_x}+{self.settings.window_y}")
         self._apply_window_icon(self.root)
 
         self.quote_queue: queue.Queue[
@@ -102,6 +175,13 @@ class StockFloaterApp:
         self.drag_moved = False
         self.opacity_drag_start: tuple[int, float] | None = None
         self.scale_drag_start: tuple[int, int, float, int, int, int, int, str] | None = None
+        self._title_drag_start: tuple[int, int, int, int] | None = None
+        self._window_resize_start: tuple[int, int, int, int, int, int, str] | None = None
+        self._maximized = False
+        self._restore_geometry: str | None = None
+        self._scroll_updating = False
+        self._resize_cursor_widgets: set[tk.Widget] = set()
+        self._current_resize_cursor = ""
         self.refresh_job: str | None = None
         self.refresh_inflight = False
         self.last_stock_quotes: dict[str, StockQuote] = {}
@@ -110,13 +190,72 @@ class StockFloaterApp:
         self.row_layout_signature: tuple | None = None
         self.chart_popup = ChartPopup(self.root, self.settings, save_settings)
 
+        shell = tk.Frame(self.root, bg=TRANSPARENT_KEY)
+        shell.pack(fill="both", expand=True)
+
+        self.title_bar = tk.Frame(shell, bg=TITLE_BG, height=self._scaled(26))
+        self.title_bar.pack(side="top", fill="x")
+        self.title_bar.pack_propagate(False)
+
+        self.title_label = tk.Label(
+            self.title_bar,
+            text="A股盯盘",
+            bg=TITLE_BG,
+            fg=TITLE_FG,
+            font=self._font(8),
+            padx=self._scaled(6),
+        )
+        self.title_label.pack(side="left")
+        self._bind_title_drag(self.title_label)
+        self.status_label = tk.Label(
+            self.title_bar,
+            text="行情 --:-- · 休市",
+            bg=TITLE_BG,
+            fg="#9aa4ad",
+            font=self._font(7),
+            padx=self._scaled(2),
+        )
+        self.status_label.pack(side="left")
+        self._bind_title_drag(self.status_label)
+
+        title_buttons = tk.Frame(self.title_bar, bg=TITLE_BG)
+        title_buttons.pack(side="right", fill="y")
+        self.close_button = self._create_title_button(title_buttons, "×", self.close, danger=True)
+        self.opacity_button = self._create_title_button(title_buttons, "◐", self.cycle_opacity)
+        self.max_button = self._create_title_button(title_buttons, "□", self.toggle_maximize)
+        self.min_button = self._create_title_button(title_buttons, "—", self.minimize_window)
+        self.pin_button = self._create_title_button(
+            title_buttons, "📌", self.toggle_topmost, active=self.settings.always_on_top
+        )
+        self._bind_title_drag(self.title_bar)
+
+        body = tk.Frame(shell, bg=TRANSPARENT_KEY)
+        body.pack(side="top", fill="both", expand=True)
+
+        self.view_tabs = tk.Frame(body, bg=TRANSPARENT_KEY, height=self._scaled(30))
+        self.view_tabs.pack(side="top", fill="x", padx=self._scaled(6), pady=(self._scaled(3), 0))
+        self.view_tabs.pack_propagate(False)
+        self.watchlist_tab = self._create_view_tab(self.view_tabs, "自选", "watchlist")
+        self.holdings_tab = self._create_view_tab(self.view_tabs, "我的持仓", "holdings")
+        self._update_view_tabs()
+
+        self.canvas = tk.Canvas(body, bg=TRANSPARENT_KEY, highlightthickness=0, bd=0)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.scrollbar = ttk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self._on_scrollbar)
+
         self.container = tk.Frame(
-            self.root,
-            bg="#0b0d0f",
+            self.canvas,
+            bg=TRANSPARENT_KEY,
             padx=self._scaled(6),
             pady=self._scaled(4),
         )
-        self.container.pack(fill="both", expand=True)
+        self.canvas_window = self.canvas.create_window(
+            (0, 0), window=self.container, anchor="nw"
+        )
+        self.container.bind("<Configure>", self._on_container_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
         self._bind_middle_opacity(self.container)
         self._bind_main_resize(self.container)
 
@@ -127,6 +266,8 @@ class StockFloaterApp:
         self.menu.add_separator()
         self.menu.add_command(label="立即刷新", command=self.refresh_quotes)
         self.menu.add_command(label="回到屏幕内", command=self.reset_window_position)
+        self.menu.add_command(label="置顶/取消置顶", command=self.toggle_topmost)
+        self.menu.add_separator()
         self.menu.add_command(label="退出", command=self.close)
 
         self.root.bind("<ButtonPress-3>", self.start_right_drag)
@@ -134,7 +275,29 @@ class StockFloaterApp:
         self.root.bind("<ButtonRelease-3>", self.finish_right_drag)
         self._bind_middle_opacity(self.root)
         self._bind_main_resize(self.root)
+        self.root.bind("<Configure>", self._sync_backdrop, add="+")
+        self.root.bind("<Map>", self._on_root_map, add="+")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        # Solid hit targets avoid transparent-color click-through at the edges.
+        self._edge_frames = []
+        for edge, placement in (
+            ('w', dict(x=0, y=0, width=RESIZE_EDGE, relheight=1)),
+            ('e', dict(relx=1, x=-RESIZE_EDGE, y=0, width=RESIZE_EDGE, relheight=1)),
+            ('n', dict(x=0, y=0, relwidth=1, height=RESIZE_EDGE)),
+            ('s', dict(x=0, rely=1, y=-RESIZE_EDGE, relwidth=1, height=RESIZE_EDGE)),
+        ):
+            frame = tk.Frame(self.root, bg=BACKDROP_BG, cursor=RESIZE_CURSORS[edge])
+            frame.place(**placement)
+            self._bind_main_resize(frame)
+            self._edge_frames.append(frame)
+        try:
+            self._tray = TrayIcon(self.icon_path)
+        except OSError as exc:
+            self._tray_error = str(exc)
+        self._tray_job = self.root.after(100, self._poll_tray)
+        create_wake_event()
+        self._wake_job = self.root.after(250, self._poll_wake)
+        self._sync_backdrop()
 
     def run(self) -> None:
         self.render_rows({})
@@ -154,9 +317,12 @@ class StockFloaterApp:
         market_quotes: dict[str, MarketIndicator],
     ) -> None:
         stocks = self._visible_items()
+        holdings = self._visible_holdings()
         boards = self._visible_boards()
-        market_keys = self._visible_market_keys()
-        rows = self._build_render_rows(stocks, boards, market_keys, quotes, board_quotes, market_quotes)
+        market_items = self._visible_market_items()
+        rows = self._build_render_rows(
+            stocks, boards, market_items, quotes, board_quotes, market_quotes, holdings, self._active_view
+        )
         layout_signature = self._row_layout_signature(rows)
         if layout_signature != self.row_layout_signature:
             self._rebuild_render_rows(rows)
@@ -164,75 +330,171 @@ class StockFloaterApp:
         else:
             self._update_render_rows(rows)
         self.root.update_idletasks()
+        self._update_scroll_region()
 
     def _build_render_rows(
         self,
         stocks: list[StockItem],
         boards: list[BoardItem],
-        market_keys: list[str],
+        market_items: list[MarketItem],
         quotes: dict[str, StockQuote],
         board_quotes: dict[str, BoardQuote],
         market_quotes: dict[str, MarketIndicator],
+        holdings: list[HoldingItem] | None = None,
+        view: str | None = None,
     ) -> list[dict[str, object]]:
+        holdings = holdings if holdings is not None else self._visible_holdings()
+        show_holdings = view in {None, "holdings"}
+        show_watchlist = view in {None, "watchlist"}
         rows: list[dict[str, object]] = []
-        if not stocks and not boards and not market_keys:
-            return [{"kind": "empty", "key": "empty", "text": "右键设置"}]
+        row_index = 0
+        color_index = 0
 
-        for index, stock in enumerate(stocks, start=1):
-            stock_key = self._stock_key(stock)
-            quote = quotes.get(stock_key)
-            percent_text, fg = self._percent_display(quote)
+        def next_color() -> str:
+            nonlocal color_index
+            color = GROUP_PALETTE[color_index % len(GROUP_PALETTE)]
+            color_index += 1
+            return color
+
+        def group_items(items: list, default_name: str) -> list[tuple[str, list]]:
+            grouped: dict[str, list] = {}
+            for position, item in enumerate(items, start=1):
+                name = (item.group or default_name).strip() or default_name
+                if isinstance(item, StockItem) and name in {"自选股", "个股"}:
+                    name = "自选"
+                grouped.setdefault(name, []).append((position, item))
+            return list(grouped.items())
+
+        if show_holdings:
+            accent = next_color()
+            rows.append(
+                {"kind": "section", "key": "section:holdings", "text": "我的持仓", "accent": accent}
+            )
+        if show_holdings and holdings:
+            base_text, profit_text, profit_fg = self._holdings_summary(holdings, quotes)
             rows.append(
                 {
-                    "kind": "quote",
-                    "key": f"stock:{index}:{stock_key}",
-                    "name": self._display_name(index, stock, quote),
-                    "price_text": self._price_display(quote, stock),
-                    "percent_text": percent_text,
-                    "percent_fg": fg,
-                    "item": stock,
-                    "chart_target": stock_chart_target(stock, quote),
+                    "kind": "summary",
+                    "key": "summary:holdings",
+                    "text": f"{base_text} | {profit_text}",
+                    "base_text": base_text,
+                    "profit_text": profit_text,
+                    "profit_fg": profit_fg,
                 }
             )
+            for position, holding in enumerate(holdings, start=1):
+                row_index += 1
+                holding_key = self._holding_key(holding)
+                quote = quotes.get(holding_key)
+                profit_text, profit_fg, detail_text = self._holding_display(holding, quote)
+                rows.append(
+                    {
+                        "kind": "holding",
+                        "key": f"holding:{position}:{holding_key}",
+                        "index": row_index,
+                        "accent": accent,
+                        "name": holding.name or (quote.name if quote else "") or holding.code,
+                        "price_text": self._holding_price_display(quote),
+                        "percent_text": profit_text,
+                        "percent_fg": profit_fg,
+                        "detail_text": detail_text,
+                        "item": holding,
+                        "chart_target": stock_chart_target(StockItem(holding.code, holding.name), quote),
+                    }
+                )
+        elif show_holdings:
+            rows.append({"kind": "empty", "key": "empty:holdings", "text": "右键设置 → 添加持仓"})
 
-        for key in market_keys:
-            quote = market_quotes.get(key)
-            name = self._market_display_name(key, quote)
-            percent_text, fg = self._percent_display(quote)
+        stock_groups = group_items(stocks, "自选")
+        if show_watchlist and not stock_groups:
+            accent = next_color()
+            rows.append({"kind": "section", "key": "section:stock:自选", "text": "自选", "accent": accent})
+            rows.append({"kind": "empty", "key": "empty:stocks", "text": "右键设置 → 添加自选"})
+        for group_name, members in (stock_groups if show_watchlist else []):
+            accent = next_color()
+            rows.append(
+                {"kind": "section", "key": f"section:stock:{group_name}", "text": group_name, "accent": accent}
+            )
+            for position, stock in members:
+                row_index += 1
+                stock_key = self._stock_key(stock)
+                quote = quotes.get(stock_key)
+                percent_text, fg = self._percent_display(quote)
+                rows.append(
+                    {
+                        "kind": "quote",
+                        "key": f"stock:{position}:{stock_key}",
+                        "index": row_index,
+                        "accent": accent,
+                        "name": self._display_name(position, stock, quote),
+                        "price_text": self._price_display(quote, stock),
+                        "percent_text": percent_text,
+                        "percent_fg": fg,
+                        "item": stock,
+                        "chart_target": stock_chart_target(stock, quote),
+                    }
+                )
+
+        for group_name, members in group_items(market_items if show_watchlist else [], MARKET_GROUP_NAME):
+            accent = next_color()
             rows.append(
                 {
-                    "kind": "market",
-                    "key": f"market:{key}",
-                    "name": name,
-                    "price_text": self._market_price_display(quote),
-                    "percent_text": percent_text,
-                    "percent_fg": fg,
-                    "chart_target": market_chart_target(key, name),
+                    "kind": "section",
+                    "key": f"section:market:{group_name}",
+                    "text": group_name,
+                    "accent": accent,
                 }
             )
+            for _position, item in members:
+                row_index += 1
+                key = item.key
+                quote = market_quotes.get(key)
+                resolved_name = self._market_display_name(key, quote)
+                name = str(row_index) if item.name_hidden else (item.name or resolved_name)
+                percent_text, fg = self._percent_display(quote)
+                rows.append(
+                    {
+                        "kind": "market",
+                        "key": f"market:{row_index}:{key}",
+                        "index": row_index,
+                        "accent": accent,
+                        "name": name,
+                        "price_text": "" if item.price_hidden else self._market_price_display(quote),
+                        "percent_text": percent_text,
+                        "percent_fg": fg,
+                        "item": item,
+                        "chart_target": market_chart_target(key, resolved_name),
+                    }
+                )
 
-        if boards:
-            rows.append({"kind": "section", "key": "section:boards", "text": "板块"})
-        for index, board in enumerate(boards, start=1):
-            board_key = self._board_key(board)
-            quote = board_quotes.get(board_key)
-            percent_text, fg = self._percent_display(quote)
+        for group_name, members in group_items(boards if show_watchlist else [], BOARD_GROUP_NAME):
+            accent = next_color()
             rows.append(
-                {
-                    "kind": "quote",
-                    "key": f"board:{index}:{board_key}",
-                    "name": self._display_board_name(index, board, quote),
-                    "price_text": self._price_display(quote, board),
-                    "percent_text": percent_text,
-                    "percent_fg": fg,
-                    "item": board,
-                    "chart_target": board_chart_target(board, quote),
-                }
+                {"kind": "section", "key": f"section:board:{group_name}", "text": group_name, "accent": accent}
             )
+            for position, board in members:
+                row_index += 1
+                board_key = self._board_key(board)
+                quote = board_quotes.get(board_key)
+                percent_text, fg = self._percent_display(quote)
+                rows.append(
+                    {
+                        "kind": "quote",
+                        "key": f"board:{position}:{board_key}",
+                        "index": row_index,
+                        "accent": accent,
+                        "name": self._display_board_name(position, board, quote),
+                        "price_text": self._price_display(quote, board),
+                        "percent_text": percent_text,
+                        "percent_fg": fg,
+                        "item": board,
+                        "chart_target": board_chart_target(board, quote),
+                    }
+                )
         return rows
 
     def _row_layout_signature(self, rows: list[dict[str, object]]) -> tuple:
-        return tuple((row["kind"], row["key"], bool(row.get("price_text"))) for row in rows)
+        return tuple((row["kind"], row["key"], bool(row.get("price_text")), bool(row.get("detail_text"))) for row in rows)
 
     def _rebuild_render_rows(self, rows: list[dict[str, object]]) -> None:
         for widgets in self.row_widgets:
@@ -245,6 +507,8 @@ class StockFloaterApp:
             kind = row_data["kind"]
             if kind == "section":
                 self.row_widgets.append(self._create_section_row(row_data))
+            elif kind == "summary":
+                self.row_widgets.append(self._create_summary_row(row_data))
             elif kind == "empty":
                 self.row_widgets.append(self._create_empty_row(row_data))
             elif kind == "market":
@@ -256,22 +520,48 @@ class StockFloaterApp:
     def _update_render_rows(self, rows: list[dict[str, object]]) -> None:
         for widgets, row_data in zip(self.row_widgets, rows):
             kind = row_data["kind"]
-            if kind in {"section", "empty"}:
-                label = widgets.get("root")
-                if isinstance(label, tk.Label):
-                    self._configure_label(label, text=str(row_data["text"]))
+            if kind == "summary":
+                base_label = widgets.get("base_label")
+                if isinstance(base_label, tk.Label):
+                    self._configure_label(base_label, text=str(row_data.get("base_text", "")))
+                profit_label = widgets.get("profit_label")
+                if isinstance(profit_label, tk.Label):
+                    self._configure_label(
+                        profit_label,
+                        text=str(row_data.get("profit_text", "")),
+                        fg=str(row_data.get("profit_fg", "#9fa5a9")),
+                    )
                 continue
+            if kind in {"section", "empty"}:
+                chip = widgets.get("chip")
+                if isinstance(chip, tk.Canvas):
+                    chip._chip_text = str(row_data["text"])
+                    chip._chip_accent = str(row_data.get("accent", "#8f8f8f"))
+                    self._draw_section_chip(chip, chip._chip_text, chip._chip_accent)
+                else:
+                    label = widgets.get("label")
+                    if isinstance(label, tk.Label):
+                        self._configure_label(label, text=str(row_data["text"]))
+                continue
+
+            index_label = widgets.get("index_label")
+            if isinstance(index_label, tk.Label):
+                self._configure_label(index_label, text=str(row_data.get("index", "")))
 
             name_label = widgets.get("name_label")
             if isinstance(name_label, tk.Label):
                 self._configure_label(
                     name_label,
                     text=str(row_data["name"]),
-                    fg="#8fa6b8" if len(str(row_data["name"])) <= 2 else "#aeb8bf",
+                    fg="#bcd2e8" if len(str(row_data["name"])) <= 2 else "#e6ebf0",
                 )
                 item = row_data.get("item")
-                if isinstance(item, (StockItem, BoardItem)):
+                if isinstance(item, (StockItem, BoardItem, MarketItem)):
                     name_label.bind("<Button-1>", lambda _event, current=item: self.toggle_name(current))
+
+            detail_label = widgets.get("detail_label")
+            if isinstance(detail_label, tk.Label):
+                self._configure_label(detail_label, text=str(row_data.get("detail_text", "")))
 
             price_label = widgets.get("price_label")
             if isinstance(price_label, tk.Label):
@@ -300,6 +590,317 @@ class StockFloaterApp:
         widget.bind("<ButtonRelease-3>", self.finish_right_drag)
         self._bind_middle_opacity(widget)
         self._bind_main_resize(widget)
+
+    # ---------------- 微信风格标题栏 ----------------
+    def _create_view_tab(self, parent: tk.Widget, text: str, view: str) -> tk.Label:
+        tab = tk.Label(
+            parent,
+            text=text,
+            bg="#20242a",
+            fg="#c9d1d8",
+            font=self._font(9, weight="bold"),
+            padx=self._scaled(14),
+            pady=self._scaled(4),
+            cursor="hand2",
+        )
+        tab.pack(side="left", fill="y", padx=(0, self._scaled(2)))
+        tab.bind("<Button-1>", lambda _event: self._set_active_view(view))
+        self._bind_main_resize(tab)
+        return tab
+
+    def _set_active_view(self, view: str) -> str:
+        if view not in {"watchlist", "holdings"} or view == self._active_view:
+            return "break"
+        self._active_view = view
+        self.settings.last_view = view
+        save_settings(self.settings)
+        self._update_view_tabs()
+        self.row_layout_signature = None
+        self.canvas.yview_moveto(0)
+        self.render_all_rows(self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
+        return "break"
+
+    def _update_view_tabs(self) -> None:
+        if not hasattr(self, "watchlist_tab"):
+            return
+        for view, tab in (("watchlist", self.watchlist_tab), ("holdings", self.holdings_tab)):
+            active = view == self._active_view
+            tab.configure(
+                bg=("#e8eaed" if active else "#20242a"),
+                fg=("#e84d2a" if active else "#c9d1d8"),
+            )
+
+    def _create_title_button(
+        self,
+        parent: tk.Widget,
+        text: str,
+        command,
+        active: bool = False,
+        danger: bool = False,
+    ) -> tk.Label:
+        label = tk.Label(
+            parent,
+            text=text,
+            bg=TITLE_BG,
+            fg=(PIN_ACTIVE_FG if active else TITLE_BUTTON_TEXT),
+            font=self._font(9),
+            width=3,
+            cursor="hand2",
+        )
+        label.pack(side="right", fill="y")
+        label._title_active = active
+        label._title_danger = danger
+
+        def invoke(_event: tk.Event) -> str:
+            command()
+            return "break"
+
+        def on_enter(_event: tk.Event) -> None:
+            label.configure(
+                bg=(CLOSE_HOVER if label._title_danger else TITLE_BUTTON_HOVER),
+                fg=("#ffffff" if label._title_danger else TITLE_BUTTON_TEXT),
+            )
+
+        def on_leave(_event: tk.Event) -> None:
+            label.configure(
+                bg=TITLE_BG,
+                fg=(PIN_ACTIVE_FG if label._title_active else TITLE_BUTTON_TEXT),
+            )
+
+        label.bind("<Button-1>", invoke)
+        label.bind("<Enter>", on_enter)
+        label.bind("<Leave>", on_leave)
+        return label
+
+    def _bind_title_drag(self, widget: tk.Widget) -> None:
+        widget.bind("<ButtonPress-1>", self.start_title_drag)
+        widget.bind("<Double-Button-1>", self._close_from_title_double_click)
+        widget.bind("<B1-Motion>", self.on_title_drag)
+        widget.bind("<ButtonRelease-1>", self.finish_title_drag)
+        widget.bind("<ButtonPress-3>", self.start_right_drag)
+        widget.bind("<B3-Motion>", self.on_right_drag)
+        widget.bind("<ButtonRelease-3>", self.finish_right_drag)
+        self._bind_middle_opacity(widget)
+
+    def _close_from_title_double_click(self, _event: tk.Event) -> str:
+        self._title_drag_start = None
+        self._pending_drag_position = None
+        self.close()
+        return "break"
+
+    def start_title_drag(self, event: tk.Event) -> str:
+        self._pending_drag_position = None
+        self._title_drag_start = (
+            event.x_root,
+            event.y_root,
+            self.root.winfo_x(),
+            self.root.winfo_y(),
+        )
+        return "break"
+
+    def on_title_drag(self, event: tk.Event) -> str:
+        if not self._title_drag_start:
+            return "break"
+        start_x, start_y, window_x, window_y = self._title_drag_start
+        self._pending_drag_position = (
+            window_x + event.x_root - start_x,
+            window_y + event.y_root - start_y,
+        )
+        if self._drag_job is None:
+            self._drag_job = self.root.after(16, self._flush_title_drag)
+        return "break"
+
+    def _flush_title_drag(self) -> None:
+        self._drag_job = None
+        if self._pending_drag_position is None or self._closing:
+            return
+        x, y = self._pending_drag_position
+        self._pending_drag_position = None
+        self._move_root(x, y)
+
+    def finish_title_drag(self, _event: tk.Event) -> str:
+        if self._title_drag_start:
+            if self._drag_job is not None:
+                self.root.after_cancel(self._drag_job)
+                self._drag_job = None
+            self._flush_title_drag()
+            self._title_drag_start = None
+            self._ensure_root_visible()
+            self.chart_popup.snap_to_root()
+            self.settings.window_x = self.root.winfo_x()
+            self.settings.window_y = self.root.winfo_y()
+            save_settings(self.settings)
+        return "break"
+
+    # ---------------- 单窗口透明度（稳定模式） ----------------
+    def _window_alpha(self) -> float:
+        return round(0.88 + 0.12 * max(0.0, min(1.0, self.settings.opacity)), 2)
+
+    def _apply_opacity(self) -> None:
+        try:
+            self.root.attributes("-alpha", self._window_alpha())
+        except tk.TclError:
+            pass
+
+    def _sync_backdrop(self, _event: tk.Event | None = None) -> None:
+        return
+
+    def _on_root_map(self, _event: tk.Event | None = None) -> None:
+        if _event is not None and _event.widget is not self.root:
+            return
+        if self._hidden or self._closing:
+            return
+        return
+
+    def toggle_topmost(self) -> None:
+        self.settings.always_on_top = not self.settings.always_on_top
+        self.root.attributes("-topmost", self.settings.always_on_top)
+        self.pin_button._title_active = self.settings.always_on_top
+        self.pin_button.configure(
+            fg=(PIN_ACTIVE_FG if self.settings.always_on_top else TITLE_BUTTON_TEXT)
+        )
+        save_settings(self.settings)
+
+    def minimize_window(self) -> None:
+        if self._tray is None:
+            try:
+                self._tray = TrayIcon(self.icon_path)
+            except OSError as exc:
+                messagebox.showerror('无法隐藏窗口', f'托盘图标创建失败，窗口将保持显示。\n{exc}', parent=self.root)
+                return
+        if not self._tray.ensure():
+            messagebox.showerror('无法隐藏窗口', '托盘不可用，窗口将保持显示。', parent=self.root)
+            return
+        self._hidden = True
+        self.root.withdraw()
+
+    def show_window(self) -> None:
+        if self._closing:
+            return
+        self._hidden = False
+        self.root.deiconify()
+        self._ensure_root_visible()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _poll_tray(self) -> None:
+        if self._closing:
+            return
+        if self._tray is not None:
+            while self._tray.events:
+                action = self._tray.events.popleft()
+                if action == 'exit':
+                    self.close()
+                    return
+                if action == 'show':
+                    self.show_window()
+                elif action == 'hide':
+                    self.minimize_window()
+        self._tray_job = self.root.after(100, self._poll_tray)
+
+    def _poll_wake(self) -> None:
+        if self._closing:
+            return
+        if consume_wake_request():
+            self.show_window()
+        self._wake_job = self.root.after(250, self._poll_wake)
+
+    def cycle_opacity(self) -> None:
+        current = self.settings.opacity
+        next_level = OPACITY_LEVELS[0]
+        for level in OPACITY_LEVELS:
+            if level < current - 0.02:
+                next_level = level
+                break
+        else:
+            next_level = OPACITY_LEVELS[0]
+        self.settings.opacity = next_level
+        self._apply_opacity()
+        save_settings(self.settings)
+
+    def toggle_maximize(self) -> None:
+        self.root.update_idletasks()
+        if self._maximized:
+            self._maximized = False
+            self.max_button.configure(text="□")
+            geometry = self._restore_geometry
+            self._restore_geometry = None
+            if geometry:
+                self.root.geometry(geometry)
+        else:
+            self._restore_geometry = (
+                f"{max(1, self.root.winfo_width())}x{max(1, self.root.winfo_height())}"
+                f"+{self.root.winfo_x()}+{self.root.winfo_y()}"
+            )
+            self._maximized = True
+            self.max_button.configure(text="❐")
+            bounds = virtual_screen_bounds(self.root)
+            width = max(320, bounds.width - 16)
+            height = max(240, bounds.height - 60)
+            self.root.geometry(f"{width}x{height}+{bounds.x + 8}+{bounds.y + 8}")
+        self.root.update_idletasks()
+        self._update_scroll_region()
+        self._sync_backdrop()
+        self.chart_popup.snap_to_root()
+
+    # ---------------- 内容滚动 ----------------
+    def _on_scrollbar(self, first: str, last: str) -> None:
+        self.scrollbar.set(first, last)
+
+    def _on_container_configure(self, _event: tk.Event | None = None) -> None:
+        self._update_scroll_region()
+
+    def _on_canvas_configure(self, _event: tk.Event | None = None) -> None:
+        width = self.canvas.winfo_width()
+        if width > 1:
+            self.canvas.itemconfig(self.canvas_window, width=width)
+        self._update_scroll_region()
+
+    def _max_body_height(self) -> int:
+        if self._maximized:
+            title_height = max(1, self.title_bar.winfo_height())
+            return max(
+                self._scaled(200),
+                self.root.winfo_height() - title_height - MAXIMIZED_BODY_MARGIN,
+            )
+        window_height = self.settings.window_height
+        if window_height and window_height >= 120:
+            title_height = max(1, self.title_bar.winfo_height())
+            return max(
+                self._scaled(120),
+                window_height - title_height - 16,
+            )
+        return self._scaled(DEFAULT_MAX_BODY_HEIGHT)
+
+    def _update_scroll_region(self) -> None:
+        if self._scroll_updating:
+            return
+        self._scroll_updating = True
+        try:
+            bbox = self.canvas.bbox("all")
+            if not bbox:
+                return
+            content_height = max(1, bbox[3] - bbox[1])
+            view_height = min(content_height, self._max_body_height())
+            if abs(int(self.canvas.cget("height")) - view_height) > 1:
+                self.canvas.configure(height=view_height)
+            self.canvas.configure(scrollregion=(0, 0, max(1, bbox[2]), content_height))
+            width = self.canvas.winfo_width()
+            if width > 1:
+                self.canvas.itemconfig(self.canvas_window, width=width)
+            if content_height > view_height + 1:
+                if not self.scrollbar.winfo_manager():
+                    self.scrollbar.pack(side="right", fill="y")
+            elif self.scrollbar.winfo_manager():
+                self.scrollbar.pack_forget()
+        finally:
+            self._scroll_updating = False
+
+    def _on_mousewheel(self, event: tk.Event) -> str:
+        if not self.scrollbar.winfo_manager():
+            return "break"
+        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        return "break"
 
     def _bind_middle_opacity(self, widget: tk.Widget) -> None:
         widget.bind("<ButtonPress-2>", self.start_middle_opacity)
@@ -331,64 +932,138 @@ class StockFloaterApp:
     def show_chart(self, target: ChartTarget, mode: str) -> None:
         self.chart_popup.show(target, mode)
 
-    def _create_section_row(self, row_data: dict[str, object]) -> dict[str, object]:
-        label = tk.Label(
-            self.container,
-            text=str(row_data["text"]),
-            fg="#8f8f8f",
-            bg="#0b0d0f",
-            font=self._font(7),
+    def _rounded_rect(self, canvas: tk.Canvas, x1: int, y1: int, x2: int, y2: int, radius: int, **kwargs) -> int:
+        points = [
+            x1 + radius, y1,
+            x2 - radius, y1,
+            x2, y1,
+            x2, y1 + radius,
+            x2, y2 - radius,
+            x2, y2,
+            x2 - radius, y2,
+            x1 + radius, y2,
+            x1, y2,
+            x1, y2 - radius,
+            x1, y1 + radius,
+            x1, y1,
+        ]
+        return canvas.create_polygon(points, smooth=True, **kwargs)
+
+    def _draw_section_chip(self, canvas: tk.Canvas, text: str, accent: str) -> None:
+        canvas.delete("all")
+        width = max(40, canvas.winfo_width())
+        height = max(16, canvas.winfo_height())
+        radius = min(9, height // 2)
+        bar_width = self._scaled(6)
+        self._rounded_rect(canvas, 2, 2, width - 2, height - 2, radius, fill=CHIP_BG, outline="")
+        self._rounded_rect(canvas, 2, 2, bar_width, height - 2, radius, fill=accent, outline="")
+        canvas.create_text(
+            bar_width + self._scaled(4),
+            height // 2,
+            text=text,
+            anchor="w",
+            fill=CHIP_FG,
+            font=self._font(8, "Microsoft YaHei UI", "bold"),
         )
-        label.pack(anchor="w", fill="x", pady=(3, 0))
-        self._bind_row_drag(label)
-        return {"root": label}
+
+    def _create_section_row(self, row_data: dict[str, object]) -> dict[str, object]:
+        text = str(row_data["text"])
+        accent = str(row_data.get("accent", "#8f8f8f"))
+        canvas = tk.Canvas(
+            self.container,
+            bg=TRANSPARENT_KEY,
+            highlightthickness=0,
+            bd=0,
+            height=self._scaled(20),
+        )
+        canvas.pack(anchor="w", fill="x", pady=(self._scaled(4), self._scaled(1)))
+        canvas._chip_text = text
+        canvas._chip_accent = accent
+        self._draw_section_chip(canvas, text, accent)
+        canvas.bind(
+            "<Configure>",
+            lambda _event, c=canvas: self._draw_section_chip(c, c._chip_text, c._chip_accent),
+        )
+        self._bind_row_drag(canvas)
+        return {"root": canvas, "chip": canvas, "chip_text": text, "chip_accent": accent}
 
     def _create_quote_row(self, row_data: dict[str, object]) -> dict[str, object]:
         price_text = str(row_data["price_text"])
-        row = tk.Frame(self.container, bg="#0b0d0f")
+        row = tk.Frame(self.container, bg=TRANSPARENT_KEY)
         row.pack(anchor="w", fill="x", pady=self._scaled(1))
-        row.columnconfigure(1, minsize=self._scaled(52 if price_text else 56))
+        accent = str(row_data.get("accent", "#4ea1ff"))
+        accent_bar = tk.Frame(row, bg=accent, width=self._scaled(4))
+        accent_bar.grid(row=0, column=0, sticky="ns", padx=(0, self._scaled(4)))
+        index_label = tk.Label(
+            row,
+            text=str(row_data.get("index", "")),
+            fg="#9aa4ad",
+            bg=TRANSPARENT_KEY,
+            font=self._font(8, "Consolas"),
+            width=2,
+            anchor="e",
+        )
+        index_label.grid(row=0, column=1, sticky="e", padx=(0, self._scaled(4)))
+        self._bind_row_drag(index_label)
+        row.columnconfigure(3, minsize=self._scaled(52 if price_text else 56))
         if price_text:
-            row.columnconfigure(2, minsize=self._scaled(56))
+            row.columnconfigure(4, minsize=self._scaled(56))
         self._bind_row_drag(row)
 
         name_label = tk.Label(
             row,
             text=str(row_data["name"]),
-            fg="#8fa6b8" if len(str(row_data["name"])) <= 2 else "#aeb8bf",
-            bg="#0b0d0f",
+            fg="#bcd2e8" if len(str(row_data["name"])) <= 2 else "#e6ebf0",
+            bg=TRANSPARENT_KEY,
             font=self._font(9),
             cursor="hand2",
         )
-        name_label.grid(row=0, column=0, sticky="w", padx=(0, self._scaled(8)))
+        name_label.grid(row=0, column=2, sticky="w", padx=(0, self._scaled(8)))
         item = row_data.get("item")
         if isinstance(item, (StockItem, BoardItem)):
             name_label.bind("<Button-1>", lambda _event, current=item: self.toggle_name(current))
         self._bind_row_drag(name_label)
 
-        percent_column = 1
-        widgets: dict[str, object] = {"root": row, "name_label": name_label}
+        percent_column = 3
+        widgets: dict[str, object] = {
+            "root": row,
+            "name_label": name_label,
+            "index_label": index_label,
+        }
+        detail_text = str(row_data.get("detail_text", ""))
+        if detail_text:
+            detail_label = tk.Label(
+                row,
+                text=detail_text,
+                fg="#9aa4ad",
+                bg=TRANSPARENT_KEY,
+                font=self._font(7, "Consolas"),
+                anchor="w",
+            )
+            detail_label.grid(row=1, column=2, columnspan=3, sticky="w", pady=(0, self._scaled(2)))
+            self._bind_row_drag(detail_label)
+            widgets["detail_label"] = detail_label
         if price_text:
             price_label = tk.Label(
                 row,
                 text=price_text,
-                fg="#8d979e",
-                bg="#0b0d0f",
+                fg="#c9d1d8",
+                bg=TRANSPARENT_KEY,
                 font=self._font(8, "Consolas"),
                 width=7,
                 anchor="e",
                 cursor="hand2",
             )
-            price_label.grid(row=0, column=1, sticky="e", padx=(0, self._scaled(6)))
+            price_label.grid(row=0, column=3, sticky="e", padx=(0, self._scaled(6)))
             self._bind_row_drag(price_label)
             widgets["price_label"] = price_label
-            percent_column = 2
+            percent_column = 4
 
         percent_label = tk.Label(
             row,
             text=str(row_data["percent_text"]),
             fg=str(row_data["percent_fg"]),
-            bg="#0b0d0f",
+            bg=TRANSPARENT_KEY,
             font=self._font(9, "Consolas", "bold"),
             width=8,
             anchor="e",
@@ -400,85 +1075,133 @@ class StockFloaterApp:
         return widgets
 
     def _create_market_row(self, row_data: dict[str, object]) -> dict[str, object]:
-        row = tk.Frame(self.container, bg="#0b0d0f")
+        price_text = str(row_data["price_text"])
+        row = tk.Frame(self.container, bg=TRANSPARENT_KEY)
         row.pack(anchor="w", fill="x", pady=self._scaled(1))
-        row.columnconfigure(1, minsize=self._scaled(52))
-        row.columnconfigure(2, minsize=self._scaled(56))
+        accent = str(row_data.get("accent", "#f5a623"))
+        accent_bar = tk.Frame(row, bg=accent, width=self._scaled(4))
+        accent_bar.grid(row=0, column=0, sticky="ns", padx=(0, self._scaled(4)))
+        index_label = tk.Label(
+            row,
+            text=str(row_data.get("index", "")),
+            fg="#9aa4ad",
+            bg=TRANSPARENT_KEY,
+            font=self._font(8, "Consolas"),
+            width=2,
+            anchor="e",
+        )
+        index_label.grid(row=0, column=1, sticky="e", padx=(0, self._scaled(4)))
+        self._bind_row_drag(index_label)
+        row.columnconfigure(3, minsize=self._scaled(52 if price_text else 56))
+        if price_text:
+            row.columnconfigure(4, minsize=self._scaled(56))
         self._bind_row_drag(row)
 
         name_label = tk.Label(
             row,
             text=str(row_data["name"]),
-            fg="#aeb8bf",
-            bg="#0b0d0f",
+            fg="#e6ebf0",
+            bg=TRANSPARENT_KEY,
             font=self._font(9),
         )
-        name_label.grid(row=0, column=0, sticky="w", padx=(0, self._scaled(8)))
+        name_label.grid(row=0, column=2, sticky="w", padx=(0, self._scaled(8)))
         self._bind_row_drag(name_label)
 
-        price_label = tk.Label(
-            row,
-            text=str(row_data["price_text"]),
-            fg="#8d979e",
-            bg="#0b0d0f",
-            font=self._font(8, "Consolas"),
-            width=7,
-            anchor="e",
-            cursor="hand2",
-        )
-        price_label.grid(row=0, column=1, sticky="e", padx=(0, self._scaled(6)))
-        self._bind_row_drag(price_label)
+        percent_column = 3
+        widgets: dict[str, object] = {
+            "root": row,
+            "name_label": name_label,
+            "index_label": index_label,
+        }
+        if price_text:
+            price_label = tk.Label(
+                row,
+                text=price_text,
+                fg="#c9d1d8",
+                bg=TRANSPARENT_KEY,
+                font=self._font(8, "Consolas"),
+                width=7,
+                anchor="e",
+                cursor="hand2",
+            )
+            price_label.grid(row=0, column=3, sticky="e", padx=(0, self._scaled(6)))
+            self._bind_row_drag(price_label)
+            widgets["price_label"] = price_label
+            percent_column = 4
 
         percent_label = tk.Label(
             row,
             text=str(row_data["percent_text"]),
             fg=str(row_data["percent_fg"]),
-            bg="#0b0d0f",
+            bg=TRANSPARENT_KEY,
             font=self._font(9, "Consolas", "bold"),
             width=8,
             anchor="e",
             cursor="hand2",
         )
-        percent_label.grid(row=0, column=2, sticky="e")
+        percent_label.grid(row=0, column=percent_column, sticky="e")
         self._bind_row_drag(percent_label)
-        return {
-            "root": row,
-            "name_label": name_label,
-            "price_label": price_label,
-            "percent_label": percent_label,
-        }
+        widgets["percent_label"] = percent_label
+        return widgets
+
+    def _create_summary_row(self, row_data: dict[str, object]) -> dict[str, object]:
+        row = tk.Frame(self.container, bg=TRANSPARENT_KEY)
+        row.pack(anchor="w", fill="x", pady=self._scaled(2))
+        base_label = tk.Label(
+            row,
+            text=str(row_data.get("base_text", "")),
+            fg="#9aa4ad",
+            bg=TRANSPARENT_KEY,
+            font=self._font(7, "Consolas"),
+            anchor="w",
+        )
+        base_label.pack(anchor="w")
+        profit_label = tk.Label(
+            row,
+            text=str(row_data.get("profit_text", "")),
+            fg=str(row_data.get("profit_fg", "#9fa5a9")),
+            bg=TRANSPARENT_KEY,
+            font=self._font(9, "Consolas", "bold"),
+            anchor="w",
+        )
+        profit_label.pack(anchor="w")
+        self._bind_row_drag(row)
+        self._bind_row_drag(base_label)
+        self._bind_row_drag(profit_label)
+        return {"root": row, "base_label": base_label, "profit_label": profit_label}
 
     def _create_empty_row(self, row_data: dict[str, object]) -> dict[str, object]:
         label = tk.Label(
             self.container,
             text=str(row_data["text"]),
-            fg="#cfcfcf",
-            bg="#0b0d0f",
+            fg="#e6ebf0",
+            bg=TRANSPARENT_KEY,
             font=self._font(9),
             padx=self._scaled(10),
             pady=self._scaled(6),
         )
         label.pack(anchor="w")
         self._bind_row_drag(label)
-        return {"root": label}
+        return {"root": label, "label": label}
 
     def _visible_items(self) -> list[StockItem]:
         return [stock for stock in self.settings.stocks if stock.enabled and stock.has_content()]
 
+    def _visible_holdings(self) -> list[HoldingItem]:
+        return [holding for holding in self.settings.holdings if holding.enabled and holding.has_content()]
+
     def _visible_boards(self) -> list[BoardItem]:
         return [board for board in self.settings.boards if board.enabled and board.has_content()]
 
+    def _visible_market_items(self) -> list[MarketItem]:
+        return [
+            item
+            for item in self.settings.markets
+            if item.enabled and item.has_content() and item.key in MARKET_INDICATORS
+        ]
+
     def _visible_market_keys(self) -> list[str]:
-        keys: list[str] = []
-        if self.settings.show_gold:
-            keys.append("gold")
-        if self.settings.show_brent:
-            keys.append("brent")
-        if self.settings.show_nasdaq:
-            keys.append("nasdaq")
-        if self.settings.show_shanghai:
-            keys.append("shanghai")
-        return keys
+        return [item.key for item in self._visible_market_items()]
 
     def _display_name(self, index: int, stock: StockItem, quote: StockQuote | None) -> str:
         if stock.name_hidden:
@@ -510,6 +1233,56 @@ class StockFloaterApp:
             return f"{quote.price:.1f}"
         return f"{quote.price:.2f}"
 
+    def _holding_price_display(self, quote: StockQuote | None) -> str:
+        if not quote or quote.price is None:
+            return "--"
+        return f"{quote.price:.2f}"
+
+    def _holding_display(self, holding: HoldingItem, quote: StockQuote | None) -> tuple[str, str, str]:
+        amount = max(0.0, holding.amount)
+        buy_price = max(0.0, holding.buy_price)
+        detail = f"投入 ¥{amount:,.2f}  成本 {buy_price:.3f}"
+        if not quote or quote.price is None or buy_price <= 0 or amount <= 0:
+            return "--", "#bdbdbd", detail
+        shares = amount / buy_price
+        market_value = shares * quote.price
+        profit = market_value - amount
+        rate = (quote.price / buy_price - 1.0) * 100
+        color = "#d44d4d" if profit > 0 else "#29985b" if profit < 0 else "#9fa5a9"
+        sign = "+" if profit > 0 else "-" if profit < 0 else ""
+        rate_sign = "+" if profit > 0 else ""
+        detail += f"  市值 ¥{market_value:,.2f}"
+        return f"{sign}¥{abs(profit):,.0f} {rate_sign}{rate:.2f}%", color, detail
+
+    def _holdings_summary(
+        self, holdings: list[HoldingItem], quotes: dict[str, StockQuote]
+    ) -> tuple[str, str, str]:
+        total_amount = 0.0
+        total_value = 0.0
+        priced = False
+        for holding in holdings:
+            amount = max(0.0, holding.amount)
+            buy_price = max(0.0, holding.buy_price)
+            total_amount += amount
+            quote = quotes.get(self._holding_key(holding))
+            if quote and quote.price is not None and buy_price > 0 and amount > 0:
+                total_value += amount / buy_price * quote.price
+                priced = True
+            else:
+                total_value += amount
+        profit = total_value - total_amount
+        rate = (profit / total_amount * 100) if total_amount > 0 else 0.0
+        color = "#d44d4d" if profit > 0 else "#29985b" if profit < 0 else "#9fa5a9"
+        sign = "+" if profit > 0 else "-" if profit < 0 else ""
+        rate_sign = "+" if profit > 0 else ""
+        base = f"总投入 ¥{total_amount:,.2f}   总市值 ¥{total_value:,.2f}"
+        if priced:
+            profit_text = f"累计 {sign}¥{abs(profit):,.2f}  {rate_sign}{rate:.2f}%"
+        else:
+            profit_text = "累计 --（等待行情）"
+            color = "#bdbdbd"
+        return base, profit_text, color
+
     def _market_display_name(self, key: str, quote: MarketIndicator | None) -> str:
         if quote:
             return quote.name
@@ -524,7 +1297,7 @@ class StockFloaterApp:
             return f"{quote.price:.1f}"
         return f"{quote.price:.2f}"
 
-    def toggle_name(self, item: StockItem | BoardItem) -> None:
+    def toggle_name(self, item: StockItem | BoardItem | MarketItem) -> None:
         item.name_hidden = not item.name_hidden
         save_settings(self.settings)
         self.render_rows({})
@@ -532,7 +1305,12 @@ class StockFloaterApp:
 
     def refresh_quotes(self) -> None:
         self.refresh_job = None
-        stocks = [(stock.code, stock.name) for stock in self._visible_items()]
+        stock_map: dict[str, tuple[str, str]] = {}
+        for stock in self._visible_items():
+            stock_map[self._stock_key(stock)] = (stock.code, stock.name)
+        for holding in self._visible_holdings():
+            stock_map[self._holding_key(holding)] = (holding.code, holding.name)
+        stocks = list(stock_map.values())
         boards = [(board.code, board.name) for board in self._visible_boards()]
         market_keys = self._visible_market_keys()
         if not stocks and not boards and not market_keys:
@@ -581,6 +1359,7 @@ class StockFloaterApp:
             self.root.after(100, self.consume_quotes)
             return
         self.refresh_inflight = False
+        self._update_quote_status(quotes, board_quotes, market_quotes)
         quotes = merge_quotes_with_cache(quotes, self.last_stock_quotes)
         board_quotes = merge_quotes_with_cache(board_quotes, self.last_board_quotes)
         market_quotes = merge_quotes_with_cache(market_quotes, self.last_market_quotes)
@@ -590,6 +1369,32 @@ class StockFloaterApp:
         self._cache_resolved_codes(quotes, board_quotes)
         self.render_all_rows(quotes, board_quotes, market_quotes)
 
+    def _update_quote_status(
+        self,
+        quotes: dict[str, StockQuote],
+        board_quotes: dict[str, BoardQuote],
+        market_quotes: dict[str, MarketIndicator],
+    ) -> None:
+        all_quotes = [*quotes.values(), *board_quotes.values(), *market_quotes.values()]
+        has_live = any(
+            getattr(quote, "percent", None) is not None or getattr(quote, "price", None) is not None
+            for quote in all_quotes
+        )
+        has_error = any(getattr(quote, "error", "") for quote in all_quotes)
+        if has_live:
+            self._last_quote_update = datetime.now()
+            self._quote_failed = has_error
+        else:
+            self._quote_failed = True
+        stamp = self._last_quote_update.strftime("%H:%M") if self._last_quote_update else "--:--"
+        state = "交易中" if self._is_active_market_time() else "休市"
+        suffix = " · 部分缓存" if has_live and has_error else " · 连接失败/缓存" if self._quote_failed else ""
+        self._configure_label(
+            self.status_label,
+            text=f"行情 {stamp} · {state}{suffix}",
+            fg="#f5a623" if self._quote_failed else "#9aa4ad",
+        )
+
     def _cache_resolved_codes(self, quotes: dict[str, StockQuote], board_quotes: dict[str, BoardQuote]) -> None:
         changed = False
         for stock in self.settings.stocks:
@@ -598,6 +1403,13 @@ class StockFloaterApp:
             quote = quotes.get(self._stock_key(stock))
             if quote and quote.code:
                 stock.code = normalize_stock_code(quote.code)
+                changed = True
+        for holding in self.settings.holdings:
+            if holding.code:
+                continue
+            quote = quotes.get(self._holding_key(holding))
+            if quote and quote.code:
+                holding.code = normalize_stock_code(quote.code)
                 changed = True
         for board in self.settings.boards:
             if board.code:
@@ -614,6 +1426,9 @@ class StockFloaterApp:
 
     def _stock_key(self, stock: StockItem) -> str:
         return normalize_stock_code(stock.code) or stock.name.strip()
+
+    def _holding_key(self, holding: HoldingItem) -> str:
+        return normalize_stock_code(holding.code) or holding.name.strip()
 
     def schedule_next_refresh(self) -> None:
         if self.refresh_job:
@@ -664,9 +1479,24 @@ class StockFloaterApp:
         self.drag_start = None
 
     def start_main_resize(self, event: tk.Event) -> str | None:
+        if self._window_resize_start or self.scale_drag_start:
+            return "break"
         corner = self._main_resize_corner_at(event)
         if not corner:
-            return None
+            edge = self._window_edge_at(event)
+            if not edge:
+                return None
+            self.root.update_idletasks()
+            self._window_resize_start = (
+                event.x_root,
+                event.y_root,
+                max(1, self.root.winfo_width()),
+                max(1, self.root.winfo_height()),
+                self.root.winfo_x(),
+                self.root.winfo_y(),
+                edge,
+            )
+            return "break"
         self.root.update_idletasks()
         self.scale_drag_start = (
             event.x_root,
@@ -681,6 +1511,8 @@ class StockFloaterApp:
         return "break"
 
     def on_main_resize(self, event: tk.Event) -> str | None:
+        if self._window_resize_start:
+            return self._on_window_resize(event)
         if not self.scale_drag_start:
             return None
         start_x, start_y, start_scale, start_w, start_h, window_x, window_y, corner = self.scale_drag_start
@@ -708,32 +1540,100 @@ class StockFloaterApp:
         return "break"
 
     def finish_main_resize(self, _event: tk.Event) -> str | None:
+        if self._window_resize_start:
+            self._window_resize_start = None
+            self._ensure_root_visible()
+            self._save_window_geometry()
+            self.chart_popup.snap_to_root()
+            return "break"
         if not self.scale_drag_start:
             return None
         self.scale_drag_start = None
         self._ensure_root_visible()
+        self._save_window_geometry()
+        return "break"
+
+    def _save_window_geometry(self) -> None:
+        self.root.update_idletasks()
+        if self._maximized:
+            return
+        self.settings.window_width = self.root.winfo_width()
+        self.settings.window_height = self.root.winfo_height()
         self.settings.window_x = self.root.winfo_x()
         self.settings.window_y = self.root.winfo_y()
         save_settings(self.settings)
+
+    def _on_window_resize(self, event: tk.Event) -> str:
+        start_x, start_y, start_w, start_h, window_x, window_y, edge = self._window_resize_start
+        min_width = self._scaled(170)
+        min_height = self._scaled(100)
+        dx = event.x_root - start_x
+        dy = event.y_root - start_y
+        new_w, new_h = start_w, start_h
+        new_x, new_y = window_x, window_y
+        if "e" in edge:
+            new_w = max(min_width, start_w + dx)
+        if "s" in edge:
+            new_h = max(min_height, start_h + dy)
+        if "w" in edge:
+            new_w = max(min_width, start_w - dx)
+            new_x = window_x + (start_w - new_w)
+        if "n" in edge:
+            new_h = max(min_height, start_h - dy)
+            new_y = window_y + (start_h - new_h)
+        self.root.geometry(f"{new_w}x{new_h}+{new_x}+{new_y}")
+        self.settings.window_width = new_w
+        self.settings.window_height = new_h
         return "break"
 
+    def _apply_resize_cursor(self, cursor: str, widget: tk.Widget | None = None) -> None:
+        # 先把上一批被改过光标的控件恢复，避免鼠标划过多个控件后残留箭头
+        for old in list(self._resize_cursor_widgets):
+            try:
+                if str(old.cget("cursor")) in RESIZE_CURSOR_VALUES:
+                    old.configure(cursor=getattr(old, "_stock_default_cursor", ""))
+            except (tk.TclError, AttributeError):
+                pass
+        self._resize_cursor_widgets.clear()
+        if not cursor:
+            return
+        targets: list[tk.Widget] = [self.root]
+        if widget is not None and widget is not self.root:
+            targets.append(widget)
+        for target in targets:
+            try:
+                target.configure(cursor=cursor)
+                self._resize_cursor_widgets.add(target)
+            except tk.TclError:
+                pass
+
     def update_main_resize_cursor(self, event: tk.Event) -> None:
+        if self._window_resize_start or self.scale_drag_start:
+            return
         widget = event.widget
         if not isinstance(widget, tk.Widget):
             return
-        if self._main_resize_corner_at(event):
-            widget.configure(cursor="sizing")
+        # 四角优先给斜向箭头，其余边缘给水平/垂直双向箭头
+        corner = self._main_resize_corner_at(event)
+        edge = corner or self._window_edge_at(event)
+        cursor = RESIZE_CURSORS.get(edge, "")
+        if cursor == self._current_resize_cursor and widget in self._resize_cursor_widgets:
             return
-        if str(widget.cget("cursor")) == "sizing":
-            widget.configure(cursor=getattr(widget, "_stock_default_cursor", ""))
+        self._current_resize_cursor = cursor
+        self._apply_resize_cursor(cursor, widget)
 
     def clear_main_resize_cursor(self, event: tk.Event) -> None:
-        widget = event.widget
-        if isinstance(widget, tk.Widget) and str(widget.cget("cursor")) == "sizing":
-            widget.configure(cursor=getattr(widget, "_stock_default_cursor", ""))
+        # 子控件之间移动也会触发 Leave，只有真正移出窗口才清除
+        if self._window_resize_start or self.scale_drag_start:
+            return
+        x, y = event.x_root, event.y_root
+        rx, ry = self.root.winfo_x(), self.root.winfo_y()
+        rw, rh = self.root.winfo_width(), self.root.winfo_height()
+        if x < rx or y < ry or x > rx + rw or y > ry + rh:
+            self._current_resize_cursor = ""
+            self._apply_resize_cursor("")
 
     def _main_resize_corner_at(self, event: tk.Event) -> str:
-        self.root.update_idletasks()
         x = event.x_root - self.root.winfo_x()
         y = event.y_root - self.root.winfo_y()
         width = max(1, self.root.winfo_width())
@@ -749,12 +1649,25 @@ class StockFloaterApp:
             return "se"
         return ""
 
+    def _window_edge_at(self, event: tk.Event) -> str:
+        x = event.x_root - self.root.winfo_x()
+        y = event.y_root - self.root.winfo_y()
+        width = max(1, self.root.winfo_width())
+        height = max(1, self.root.winfo_height())
+        margin = max(RESIZE_EDGE, self._scaled(6))
+        edge = ""
+        if y <= margin:
+            edge = "n"
+        elif y >= height - margin:
+            edge = "s"
+        if x <= margin:
+            edge = "w" + edge
+        elif x >= width - margin:
+            edge = edge + "e"
+        return edge
+
     def _move_root(self, x: int, y: int) -> None:
-        old_x = self.root.winfo_x()
-        old_y = self.root.winfo_y()
         self.root.geometry(f"+{x}+{y}")
-        self.root.update_idletasks()
-        self.chart_popup.follow_root_move(self.root.winfo_x() - old_x, self.root.winfo_y() - old_y)
 
     def start_middle_opacity(self, event: tk.Event) -> None:
         self.opacity_drag_start = (event.y_root, self.settings.opacity)
@@ -764,7 +1677,7 @@ class StockFloaterApp:
             return
         start_y, start_opacity = self.opacity_drag_start
         self.settings.opacity = opacity_from_middle_drag(start_opacity, event.y_root - start_y)
-        self.root.attributes("-alpha", self.settings.opacity)
+        self._apply_opacity()
 
     def finish_middle_opacity(self, _event: tk.Event) -> None:
         if not self.opacity_drag_start:
@@ -773,6 +1686,11 @@ class StockFloaterApp:
         save_settings(self.settings)
 
     def reset_window_position(self) -> None:
+        if self._maximized and self._restore_geometry:
+            self.root.geometry(self._restore_geometry)
+            self._maximized = False
+            self._restore_geometry = None
+            self.max_button.configure(text="□")
         self.settings.window_x = 80
         self.settings.window_y = 80
         self.root.geometry(f"+{self.settings.window_x}+{self.settings.window_y}")
@@ -793,7 +1711,7 @@ class StockFloaterApp:
 
         def apply_opacity() -> None:
             self.settings.opacity = round(value.get(), 2)
-            self.root.attributes("-alpha", self.settings.opacity)
+            self._apply_opacity()
             save_settings(self.settings)
 
         ttk.Button(dialog, text="应用", command=apply_opacity).pack(padx=14, pady=(6, 12))
@@ -834,17 +1752,34 @@ class StockFloaterApp:
         self._apply_window_icon(dialog)
 
         stock_entries: list[dict[str, object]] = []
+        holding_entries: list[dict[str, object]] = []
         board_entries: list[dict[str, object]] = []
-        gold_var = tk.BooleanVar(value=self.settings.show_gold)
-        brent_var = tk.BooleanVar(value=self.settings.show_brent)
-        nasdaq_var = tk.BooleanVar(value=self.settings.show_nasdaq)
-        shanghai_var = tk.BooleanVar(value=self.settings.show_shanghai)
-        base_width = 960
+        market_entries: list[dict[str, object]] = []
+        base_width = 1040
         min_height = 720
         settings_ready = False
 
-        content = tk.Frame(dialog, bg="#0f172a", padx=18, pady=14)
-        content.pack(fill="both", expand=True)
+        settings_shell = tk.Frame(dialog, bg="#0f172a")
+        settings_shell.pack(fill="both", expand=True)
+        settings_canvas = tk.Canvas(settings_shell, bg="#0f172a", highlightthickness=0, bd=0)
+        settings_scrollbar = ttk.Scrollbar(settings_shell, orient="vertical", command=settings_canvas.yview)
+        settings_scrollbar.pack(side="right", fill="y")
+        settings_canvas.pack(side="left", fill="both", expand=True)
+        settings_canvas.configure(yscrollcommand=settings_scrollbar.set)
+        content = tk.Frame(settings_canvas, bg="#0f172a", padx=18, pady=14)
+        content_window = settings_canvas.create_window((0, 0), window=content, anchor="nw")
+        content.bind(
+            "<Configure>",
+            lambda _event: settings_canvas.configure(scrollregion=settings_canvas.bbox("all")),
+        )
+        settings_canvas.bind(
+            "<Configure>",
+            lambda event: settings_canvas.itemconfigure(content_window, width=event.width),
+        )
+        settings_canvas.bind(
+            "<MouseWheel>",
+            lambda event: settings_canvas.yview_scroll(int(-event.delta / 120), "units"),
+        )
 
         def adjust_dialog_size(place: bool = False) -> None:
             dialog.update_idletasks()
@@ -862,14 +1797,14 @@ class StockFloaterApp:
             x, y = clamp_window_position(dialog.winfo_x(), dialog.winfo_y(), width, height, bounds)
             dialog.geometry(f"{width}x{height}+{x}+{y}")
 
-        def relabel_rows(entries: list[dict[str, object]]) -> None:
+        def relabel_rows(entries: list[dict[str, object]], prefix: str = "代码") -> None:
             index = 1
             for entry_data in entries:
                 if entry_data.get("removed"):
                     continue
                 index_label = entry_data.get("index_label")
                 if index_label:
-                    index_label.configure(text=f"{index}. 代码")
+                    index_label.configure(text=f"{index}. {prefix}")
                 index += 1
 
         def schedule_settings_resize() -> None:
@@ -926,7 +1861,7 @@ class StockFloaterApp:
 
         title_row = tk.Frame(content, bg="#0f172a")
         title_row.pack(fill="x", pady=(0, 6))
-        label(title_row, "标的", 11, "bold").pack(side="left")
+        label(title_row, "自选", 11, "bold").pack(side="left")
         tools_row = tk.Frame(title_row, bg="#0f172a")
         tools_row.pack(side="right")
         stock_rows = tk.Frame(content, bg="#0f172a")
@@ -947,17 +1882,22 @@ class StockFloaterApp:
             name_var = tk.StringVar(value=item.name)
             text_entry(row, name_var, 18).grid(row=0, column=3, padx=(0, 10))
 
+            label(row, "分组").grid(row=0, column=4, sticky="w", padx=(0, 4))
+            group_var = tk.StringVar(value=item.group)
+            text_entry(row, group_var, 10).grid(row=0, column=5, padx=(0, 10))
+
             enabled_var = tk.BooleanVar(value=item.enabled)
             hidden_var = tk.BooleanVar(value=item.name_hidden)
             price_hidden_var = tk.BooleanVar(value=item.price_hidden)
-            check(row, "显示", enabled_var).grid(row=0, column=4, padx=(0, 8), sticky="w")
-            check(row, "隐藏名称", hidden_var).grid(row=0, column=5, padx=(0, 8), sticky="w")
-            check(row, "隐藏价格", price_hidden_var).grid(row=0, column=6, padx=(0, 8), sticky="w")
+            check(row, "显示", enabled_var).grid(row=0, column=6, padx=(0, 8), sticky="w")
+            check(row, "隐藏名称", hidden_var).grid(row=0, column=7, padx=(0, 8), sticky="w")
+            check(row, "隐藏价格", price_hidden_var).grid(row=0, column=8, padx=(0, 8), sticky="w")
             entry = {
                 "row": row,
                 "index_label": index_label,
                 "code": code_var,
                 "name": name_var,
+                "group": group_var,
                 "enabled": enabled_var,
                 "hidden": hidden_var,
                 "price_hidden": price_hidden_var,
@@ -970,7 +1910,7 @@ class StockFloaterApp:
                 relabel_rows(stock_entries)
                 schedule_settings_resize()
 
-            button(row, "删除", remove_row, width=5).grid(row=0, column=7, sticky="e")
+            button(row, "删除", remove_row, width=5).grid(row=0, column=9, sticky="e")
             stock_entries.append(entry)
             relabel_rows(stock_entries)
             schedule_settings_resize()
@@ -978,7 +1918,58 @@ class StockFloaterApp:
         for stock in self._settings_items(self.settings.stocks, StockItem):
             add_stock_row(stock)
 
-        button(content, "添加标的", add_stock_row).pack(anchor="w", pady=(8, 14))
+        button(content, "添加自选", add_stock_row).pack(anchor="w", pady=(8, 14))
+
+        label(content, "我的持仓", 11, "bold").pack(anchor="w", pady=(0, 6))
+        holding_rows = tk.Frame(content, bg="#0f172a")
+        holding_rows.pack(fill="x")
+
+        def add_holding_row(holding: HoldingItem | None = None) -> None:
+            item = holding or HoldingItem()
+            index = len(holding_entries) + 1
+            row = tk.Frame(holding_rows, bg="#0f172a")
+            row.pack(fill="x", pady=(4, 0))
+            index_label = label(row, f"{index}. 代码")
+            index_label.grid(row=0, column=0, sticky="w", padx=(0, 4))
+            code_var = tk.StringVar(value=item.code)
+            text_entry(row, code_var, 13).grid(row=0, column=1, padx=(0, 10))
+            label(row, "名称").grid(row=0, column=2, sticky="w", padx=(0, 4))
+            name_var = tk.StringVar(value=item.name)
+            text_entry(row, name_var, 16).grid(row=0, column=3, padx=(0, 10))
+            label(row, "买入金额").grid(row=0, column=4, sticky="w", padx=(0, 4))
+            amount_var = tk.StringVar(value=(f"{item.amount:g}" if item.amount else ""))
+            text_entry(row, amount_var, 12).grid(row=0, column=5, padx=(0, 10))
+            label(row, "买入价").grid(row=0, column=6, sticky="w", padx=(0, 4))
+            buy_price_var = tk.StringVar(value=(f"{item.buy_price:g}" if item.buy_price else ""))
+            text_entry(row, buy_price_var, 10).grid(row=0, column=7, padx=(0, 10))
+            enabled_var = tk.BooleanVar(value=item.enabled)
+            check(row, "显示", enabled_var).grid(row=0, column=8, padx=(0, 8), sticky="w")
+            entry = {
+                "row": row,
+                "index_label": index_label,
+                "code": code_var,
+                "name": name_var,
+                "amount": amount_var,
+                "buy_price": buy_price_var,
+                "enabled": enabled_var,
+                "removed": False,
+            }
+
+            def remove_row() -> None:
+                entry["removed"] = True
+                row.destroy()
+                relabel_rows(holding_entries)
+                schedule_settings_resize()
+
+            button(row, "删除", remove_row, width=5).grid(row=0, column=9, sticky="e")
+            holding_entries.append(entry)
+            relabel_rows(holding_entries)
+            schedule_settings_resize()
+
+        for holding in self._settings_items(self.settings.holdings, HoldingItem):
+            add_holding_row(holding)
+
+        button(content, "添加持仓", add_holding_row).pack(anchor="w", pady=(8, 14))
 
         label(content, "板块", 11, "bold").pack(anchor="w", pady=(0, 6))
         board_rows = tk.Frame(content, bg="#0f172a")
@@ -999,17 +1990,22 @@ class StockFloaterApp:
             name_var = tk.StringVar(value=item.name)
             text_entry(row, name_var, 18).grid(row=0, column=3, padx=(0, 10))
 
+            label(row, "分组").grid(row=0, column=4, sticky="w", padx=(0, 4))
+            group_var = tk.StringVar(value=item.group)
+            text_entry(row, group_var, 10).grid(row=0, column=5, padx=(0, 10))
+
             enabled_var = tk.BooleanVar(value=item.enabled)
             hidden_var = tk.BooleanVar(value=item.name_hidden)
             price_hidden_var = tk.BooleanVar(value=item.price_hidden)
-            check(row, "显示", enabled_var).grid(row=0, column=4, padx=(0, 8), sticky="w")
-            check(row, "隐藏名称", hidden_var).grid(row=0, column=5, padx=(0, 8), sticky="w")
-            check(row, "隐藏价格", price_hidden_var).grid(row=0, column=6, padx=(0, 8), sticky="w")
+            check(row, "显示", enabled_var).grid(row=0, column=6, padx=(0, 8), sticky="w")
+            check(row, "隐藏名称", hidden_var).grid(row=0, column=7, padx=(0, 8), sticky="w")
+            check(row, "隐藏价格", price_hidden_var).grid(row=0, column=8, padx=(0, 8), sticky="w")
             entry = {
                 "row": row,
                 "index_label": index_label,
                 "code": code_var,
                 "name": name_var,
+                "group": group_var,
                 "enabled": enabled_var,
                 "hidden": hidden_var,
                 "price_hidden": price_hidden_var,
@@ -1022,7 +2018,7 @@ class StockFloaterApp:
                 relabel_rows(board_entries)
                 schedule_settings_resize()
 
-            button(row, "删除", remove_row, width=5).grid(row=0, column=7, sticky="e")
+            button(row, "删除", remove_row, width=5).grid(row=0, column=9, sticky="e")
             board_entries.append(entry)
             relabel_rows(board_entries)
             schedule_settings_resize()
@@ -1032,13 +2028,62 @@ class StockFloaterApp:
 
         button(content, "添加板块", add_board_row).pack(anchor="w", pady=(8, 14))
 
-        market_row = tk.Frame(content, bg="#0f172a")
-        market_row.pack(fill="x", pady=(0, 12))
-        label(market_row, "市场", 11, "bold").grid(row=0, column=0, sticky="w", padx=(0, 10))
-        check(market_row, "黄金", gold_var).grid(row=0, column=1, padx=(0, 8))
-        check(market_row, "布油", brent_var).grid(row=0, column=2, padx=(0, 8))
-        check(market_row, "纳指", nasdaq_var).grid(row=0, column=3, padx=(0, 8))
-        check(market_row, "上证", shanghai_var).grid(row=0, column=4, padx=(0, 8))
+        label(content, "自选指数", 11, "bold").pack(anchor="w", pady=(0, 6))
+        market_rows = tk.Frame(content, bg="#0f172a")
+        market_rows.pack(fill="x")
+
+        def add_market_row(market: MarketItem | None = None) -> None:
+            item = market or MarketItem()
+            index = len(market_entries) + 1
+            row = tk.Frame(market_rows, bg="#0f172a")
+            row.pack(fill="x", pady=(4, 0))
+
+            index_label = label(row, f"{index}. 指数")
+            index_label.grid(row=0, column=0, sticky="w", padx=(0, 4))
+            key_var = tk.StringVar(value=item.key)
+            text_entry(row, key_var, 13).grid(row=0, column=1, padx=(0, 10))
+
+            label(row, "名称").grid(row=0, column=2, sticky="w", padx=(0, 4))
+            name_var = tk.StringVar(value=item.name)
+            text_entry(row, name_var, 18).grid(row=0, column=3, padx=(0, 10))
+
+            label(row, "分组").grid(row=0, column=4, sticky="w", padx=(0, 4))
+            group_var = tk.StringVar(value=item.group)
+            text_entry(row, group_var, 10).grid(row=0, column=5, padx=(0, 10))
+
+            enabled_var = tk.BooleanVar(value=item.enabled)
+            hidden_var = tk.BooleanVar(value=item.name_hidden)
+            price_hidden_var = tk.BooleanVar(value=item.price_hidden)
+            check(row, "显示", enabled_var).grid(row=0, column=6, padx=(0, 8), sticky="w")
+            check(row, "隐藏名称", hidden_var).grid(row=0, column=7, padx=(0, 8), sticky="w")
+            check(row, "隐藏价格", price_hidden_var).grid(row=0, column=8, padx=(0, 8), sticky="w")
+            entry = {
+                "row": row,
+                "index_label": index_label,
+                "key": key_var,
+                "name": name_var,
+                "group": group_var,
+                "enabled": enabled_var,
+                "hidden": hidden_var,
+                "price_hidden": price_hidden_var,
+                "removed": False,
+            }
+
+            def remove_row() -> None:
+                entry["removed"] = True
+                row.destroy()
+                relabel_rows(market_entries, "指数")
+                schedule_settings_resize()
+
+            button(row, "删除", remove_row, width=5).grid(row=0, column=9, sticky="e")
+            market_entries.append(entry)
+            relabel_rows(market_entries, "指数")
+            schedule_settings_resize()
+
+        for market in self._settings_items(self.settings.markets, MarketItem):
+            add_market_row(market)
+
+        button(content, "添加自选指数", add_market_row).pack(anchor="w", pady=(8, 14))
 
         refresh_row = tk.Frame(content, bg="#0f172a")
         refresh_row.pack(fill="x", pady=(0, 10))
@@ -1046,7 +2091,7 @@ class StockFloaterApp:
         refresh_var = tk.StringVar(value=str(self.settings.refresh_seconds))
         text_entry(refresh_row, refresh_var, 8).pack(side="left", padx=8)
 
-        hint = "标的可填股票或ETF代码/名称；板块填代码或名称也可刷新。"
+        hint = "自选和持仓均可填股票或ETF代码；持仓填写买入金额和买入价后，自动计算份额、当前市值、浮动盈亏和收益率。"
         tk.Label(content, text=hint, bg="#0f172a", fg="#94a3b8", font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(0, 12))
 
         button_row = tk.Frame(content, bg="#0f172a")
@@ -1059,6 +2104,7 @@ class StockFloaterApp:
                     continue
                 code_var = entry["code"]
                 name_var = entry["name"]
+                group_var = entry["group"]
                 enabled_var = entry["enabled"]
                 hidden_var = entry["hidden"]
                 price_hidden_var = entry["price_hidden"]
@@ -1069,15 +2115,42 @@ class StockFloaterApp:
                     enabled=enabled_var.get(),
                     name_hidden=hidden_var.get(),
                     price_hidden=price_hidden_var.get(),
+                    group=group_var.get().strip(),
                 )
                 if item.has_content():
                     stocks.append(item)
+            holdings: list[HoldingItem] = []
+            for entry in holding_entries:
+                if entry.get("removed"):
+                    continue
+                try:
+                    amount = float(entry["amount"].get().strip() or 0)
+                    buy_price = float(entry["buy_price"].get().strip() or 0)
+                except ValueError:
+                    messagebox.showerror("设置错误", "持仓的买入金额和买入价必须填写数字。")
+                    return None
+                if amount < 0 or buy_price < 0:
+                    messagebox.showerror("设置错误", "持仓的买入金额和买入价不能小于 0。")
+                    return None
+                item = HoldingItem(
+                    code=normalize_stock_code(entry["code"].get()),
+                    name=entry["name"].get().strip(),
+                    amount=amount,
+                    buy_price=buy_price,
+                    enabled=entry["enabled"].get(),
+                )
+                if item.has_content():
+                    if amount <= 0 or buy_price <= 0:
+                        messagebox.showerror("设置错误", "每笔持仓都需要填写大于 0 的买入金额和买入价。")
+                        return None
+                    holdings.append(item)
             boards: list[BoardItem] = []
             for entry in board_entries:
                 if entry.get("removed"):
                     continue
                 code_var = entry["code"]
                 name_var = entry["name"]
+                group_var = entry["group"]
                 enabled_var = entry["enabled"]
                 hidden_var = entry["hidden"]
                 price_hidden_var = entry["price_hidden"]
@@ -1088,9 +2161,34 @@ class StockFloaterApp:
                     enabled=enabled_var.get(),
                     name_hidden=hidden_var.get(),
                     price_hidden=price_hidden_var.get(),
+                    group=group_var.get().strip(),
                 )
                 if item.has_content():
                     boards.append(item)
+            markets: list[MarketItem] = []
+            for entry in market_entries:
+                if entry.get("removed"):
+                    continue
+                key_var = entry["key"]
+                name_var = entry["name"]
+                group_var = entry["group"]
+                enabled_var = entry["enabled"]
+                hidden_var = entry["hidden"]
+                price_hidden_var = entry["price_hidden"]
+                item = MarketItem(
+                    key=normalize_market_key(key_var.get()),
+                    name=name_var.get().strip(),
+                    enabled=enabled_var.get(),
+                    name_hidden=hidden_var.get(),
+                    price_hidden=price_hidden_var.get(),
+                    group=group_var.get().strip(),
+                )
+                if item.has_content():
+                    markets.append(item)
+
+            def market_on(key: str) -> bool:
+                return any(market.key == key and market.enabled for market in markets)
+
             try:
                 refresh_seconds = max(1, int(refresh_var.get()))
             except ValueError:
@@ -1099,16 +2197,21 @@ class StockFloaterApp:
 
             new_settings = AppSettings(
                 stocks=stocks,
+                holdings=holdings,
                 boards=boards,
-                show_gold=gold_var.get(),
-                show_brent=brent_var.get(),
-                show_nasdaq=nasdaq_var.get(),
-                show_shanghai=shanghai_var.get(),
+                markets=markets,
+                show_gold=market_on("gold"),
+                show_brent=market_on("brent"),
+                show_nasdaq=market_on("nasdaq"),
+                show_shanghai=market_on("shanghai"),
                 opacity=self.settings.opacity,
                 scale=self.settings.scale,
+                always_on_top=self.settings.always_on_top,
                 refresh_seconds=refresh_seconds,
                 window_x=self.settings.window_x,
                 window_y=self.settings.window_y,
+                window_width=self.settings.window_width,
+                window_height=self.settings.window_height,
                 chart_width=self.settings.chart_width,
                 chart_height=self.settings.chart_height,
             )
@@ -1174,13 +2277,30 @@ class StockFloaterApp:
         adjust_dialog_size(place=True)
 
     def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if self._drag_job is not None:
+            self.root.after_cancel(self._drag_job)
+            self._drag_job = None
+        if self._tray_job:
+            self.root.after_cancel(self._tray_job)
+        if self._wake_job:
+            self.root.after_cancel(self._wake_job)
+            self._wake_job = None
+        close_wake_event()
+        if self._tray is not None:
+            self._tray.close()
         if self.refresh_job:
             self.root.after_cancel(self.refresh_job)
         self.chart_popup.close()
+        if self._maximized and self._restore_geometry:
+            self.root.geometry(self._restore_geometry)
+            self._maximized = False
+            self._restore_geometry = None
+            self.max_button.configure(text="□")
         self._ensure_root_visible()
-        self.settings.window_x = self.root.winfo_x()
-        self.settings.window_y = self.root.winfo_y()
-        save_settings(self.settings)
+        self._save_window_geometry()
         self.root.destroy()
 
     def _font(self, size: int, family: str = "Microsoft YaHei UI", weight: str = "normal") -> tuple[str, int, str]:
@@ -1191,6 +2311,13 @@ class StockFloaterApp:
 
     def _apply_scale(self) -> None:
         self.container.configure(padx=self._scaled(6), pady=self._scaled(4))
+        self.title_bar.configure(height=self._scaled(26))
+        self.title_label.configure(font=self._font(8))
+        self.status_label.configure(font=self._font(7))
+        for button in (self.pin_button, self.min_button, self.max_button, self.opacity_button, self.close_button):
+            button.configure(font=self._font(9))
+        self._update_scroll_region()
+        self._sync_backdrop()
 
     def _settings_items(self, items: list[StockItem] | list[BoardItem], item_type):
         filled_items = list(items)
@@ -1244,6 +2371,7 @@ class StockFloaterApp:
         if x != self.root.winfo_x() or y != self.root.winfo_y():
             self.root.geometry(f"+{x}+{y}")
             self.root.update_idletasks()
+        self._sync_backdrop()
         if save:
             self.settings.window_x = x
             self.settings.window_y = y
