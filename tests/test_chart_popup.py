@@ -2,6 +2,7 @@ import pathlib
 import sys
 import tkinter as tk
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
@@ -24,6 +25,26 @@ from stock_floater.windowing import Rect
 
 
 class ChartPopupTests(unittest.TestCase):
+    def test_chart_fetch_worker_never_calls_tk_from_background_thread(self) -> None:
+        root = tk.Tk()
+        root.withdraw()
+        popup = ChartPopup(root)
+        window = ChartPopupWindow(popup, ChartTarget("测试", "", "暂无"), "daily")
+        series = ChartSeries("测试", [ChartPoint("01", 1, 2, 3, 1)])
+        try:
+            window._create_window()
+            with patch("stock_floater.chart_popup.fetch_chart_series", return_value=series):
+                window._fetch_series_async()
+                # The worker only writes to the queue. Tk consumes the result
+                # from its own event loop, so closing immediately is safe.
+                window.close()
+                root.update()
+            self.assertFalse(window.loading)
+        finally:
+            if window.window:
+                window.close()
+            root.destroy()
+
     def test_places_popup_on_left_of_root_when_space_allows(self) -> None:
         bounds = Rect(0, 0, 1920, 1080)
 

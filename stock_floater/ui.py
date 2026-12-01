@@ -60,7 +60,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.3.0"
+APP_VERSION = "v1.3.1"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -2703,6 +2703,7 @@ class StockFloaterApp:
             "• 在任意一行上右键：上移/下移调整顺序、设置分组、打开K线或东方财富网页。\n\n"
             "版本说明：\n"
             "• 持仓总览、标签记忆、指数分区、顶部时钟和市场状态、白灰交替列表。\n"
+            "• K线行情在后台安全加载；关闭图表或退出时不会再产生 Tk 线程异常。\n"
             "• 配置自动备份、损坏恢复、异常日志（菜单可查看）和开机启动设置。\n\n"
         )
         text.insert("1.0", guide)

@@ -1,3 +1,4 @@
+import queue
 import threading
 import tkinter as tk
 
@@ -242,6 +243,8 @@ class ChartPopupWindow:
         self.show_volume = False
         self.show_macd = False
         self.refresh_job: str | None = None
+        self.result_job: str | None = None
+        self.result_queue: queue.Queue[ChartSeries] = queue.Queue()
         self.loading = False
 
     def show(self) -> None:
@@ -257,6 +260,13 @@ class ChartPopupWindow:
             except tk.TclError:
                 pass
             self.refresh_job = None
+        if self.result_job:
+            try:
+                self.root.after_cancel(self.result_job)
+            except tk.TclError:
+                pass
+            self.result_job = None
+        self.loading = False
         if self.window:
             self.window.destroy()
         self.window = None
@@ -268,14 +278,31 @@ class ChartPopupWindow:
             return
         self.loading = True
 
+        # Schedule polling from the Tk thread before starting the worker. The
+        # worker must never call root.after(): Tk is not thread-safe and doing
+        # so raises "main thread is not in main loop" during shutdown.
+        self.result_job = self.root.after(50, self._poll_fetch_result)
+
         def worker() -> None:
-            series = fetch_chart_series(self.target, self.mode)
             try:
-                self.root.after(0, lambda: self._show_series(series))
-            except tk.TclError:
-                pass
+                series = fetch_chart_series(self.target, self.mode)
+            except Exception:
+                series = ChartSeries(self.target.title, [], "图表暂不可用，稍后自动重试。")
+            self.result_queue.put(series)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _poll_fetch_result(self) -> None:
+        self.result_job = None
+        if not self.window:
+            self.loading = False
+            return
+        try:
+            series = self.result_queue.get_nowait()
+        except queue.Empty:
+            self.result_job = self.root.after(50, self._poll_fetch_result)
+            return
+        self._show_series(series)
 
     def _schedule_refresh(self) -> None:
         if not self.window:
