@@ -183,6 +183,31 @@ class RenderStabilityTests(unittest.TestCase):
                 app.root.after_cancel(app.refresh_job)
             app.root.destroy()
 
+    def test_quick_holding_editor_is_singleton_and_has_five_fields(self) -> None:
+        app = StockFloaterApp()
+        app.root.withdraw()
+        try:
+            app.open_holding_editor()
+            app.root.update()
+            dialog = app.panels.get("holding_editor")
+            self.assertIsNotNone(dialog)
+            self.assertEqual(dialog.title(), "快速添加持仓")
+
+            def descendants(widget):
+                for child in widget.winfo_children():
+                    yield child
+                    yield from descendants(child)
+
+            entries = [widget for widget in descendants(dialog) if widget.winfo_class() == "TEntry"]
+            self.assertEqual(len(entries), 5)
+
+            app.open_holding_editor()
+            self.assertIs(app.panels.get("holding_editor"), dialog)
+        finally:
+            for panel in list(app.panels.values()):
+                panel.destroy()
+            app.close()
+
 
 if __name__ == "__main__":
     unittest.main()

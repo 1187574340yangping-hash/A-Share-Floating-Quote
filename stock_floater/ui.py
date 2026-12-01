@@ -60,7 +60,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.3.2"
+APP_VERSION = "v1.4.0"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -478,6 +478,7 @@ class StockFloaterApp:
         self.startup_var = tk.BooleanVar(value=is_startup_enabled())
         self.start_hidden_var = tk.BooleanVar(value=self.settings.start_hidden)
         self.menu = tk.Menu(self.root, tearoff=False)
+        self.menu.add_command(label="快速添加持仓...", command=self.open_holding_editor)
         self.menu.add_command(label="设置", command=self.open_settings)
         self.menu.add_command(label="缩放", command=self.open_scale)
         self.menu.add_command(label="透明度", command=self.open_opacity)
@@ -2084,6 +2085,83 @@ class StockFloaterApp:
         self.render_rows({})
         self.refresh_quotes()
 
+    def open_holding_editor(self, holding: HoldingItem | None = None) -> None:
+        """Open a compact add/edit form for the most common holding workflow."""
+        dialog = self._open_panel("holding_editor")
+        if dialog is None:
+            return
+        editing = holding is not None
+        item = holding or HoldingItem()
+        prepare_dialog_for_hidden_layout(dialog, 400, 300)
+        dialog.title("编辑持仓" if editing else "快速添加持仓")
+        dialog.attributes("-topmost", True)
+        dialog.resizable(False, False)
+        self._apply_window_icon(dialog)
+
+        form = ttk.Frame(dialog, padding=14)
+        form.pack(fill="both", expand=True)
+        values = {
+            "code": tk.StringVar(value=item.code),
+            "name": tk.StringVar(value=item.name),
+            "amount": tk.StringVar(value=f"{item.amount:g}" if item.amount else ""),
+            "buy_price": tk.StringVar(value=f"{item.buy_price:g}" if item.buy_price else ""),
+            "group": tk.StringVar(value=item.group),
+        }
+        fields = (
+            ("股票/ETF代码", "code", "例如 sh600519、510300"),
+            ("名称", "name", "可选，行情成功后可自动识别"),
+            ("买入金额", "amount", "实际投入金额"),
+            ("买入价格", "buy_price", "每股/每份买入价"),
+            ("分组", "group", "留空归入“我的持仓”"),
+        )
+        first_entry: ttk.Entry | None = None
+        for row, (label_text, key, hint) in enumerate(fields):
+            ttk.Label(form, text=label_text).grid(row=row, column=0, sticky="w", pady=5)
+            entry = ttk.Entry(form, textvariable=values[key], width=25)
+            entry.grid(row=row, column=1, sticky="ew", padx=(12, 8), pady=5)
+            ttk.Label(form, text=hint, foreground="#6b7280").grid(row=row, column=2, sticky="w", pady=5)
+            if first_entry is None:
+                first_entry = entry
+        form.columnconfigure(1, weight=1)
+
+        def save_holding() -> str:
+            code = normalize_stock_code(values["code"].get())
+            name = values["name"].get().strip()
+            if not code and not name:
+                messagebox.showerror("持仓信息不完整", "请至少填写股票代码或名称。", parent=dialog)
+                return "break"
+            try:
+                amount = float(values["amount"].get().strip())
+                buy_price = float(values["buy_price"].get().strip())
+            except ValueError:
+                messagebox.showerror("持仓信息有误", "买入金额和买入价格必须填写数字。", parent=dialog)
+                return "break"
+            if amount <= 0 or buy_price <= 0:
+                messagebox.showerror("持仓信息有误", "买入金额和买入价格必须大于 0。", parent=dialog)
+                return "break"
+
+            item.code = code
+            item.name = name
+            item.amount = amount
+            item.buy_price = buy_price
+            item.group = values["group"].get().strip()
+            item.enabled = True
+            if not editing:
+                self.settings.holdings.append(item)
+            self._refresh_rows()
+            dialog.destroy()
+            self.request_refresh()
+            return "break"
+
+        actions = ttk.Frame(form)
+        actions.grid(row=len(fields), column=0, columnspan=3, sticky="e", pady=(14, 0))
+        ttk.Button(actions, text="取消", command=dialog.destroy).pack(side="right", padx=(8, 0))
+        ttk.Button(actions, text="保存", command=save_holding).pack(side="right")
+        dialog.bind("<Return>", lambda _event: save_holding(), add="+")
+        self._place_dialog_near_root(dialog)
+        if first_entry is not None and self.root.focus_displayof() is not None:
+            first_entry.focus_set()
+
     def refresh_quotes(self) -> None:
         self.refresh_job = None
         stock_map: dict[str, tuple[str, str]] = {}
@@ -2418,6 +2496,9 @@ class StockFloaterApp:
             menu.add_cascade(label="移动到分组", menu=submenu)
             if current:
                 menu.add_command(label=f"删除分组「{current}」", command=lambda g=current: self._remove_group(g))
+        if isinstance(item, HoldingItem):
+            menu.add_separator()
+            menu.add_command(label="编辑这笔持仓...", command=lambda i=item: self.open_holding_editor(i))
         if isinstance(item, (StockItem, BoardItem, MarketItem)):
             menu.add_separator()
             if hasattr(item, "name_hidden"):
@@ -2730,6 +2811,10 @@ class StockFloaterApp:
             "• 双击标题栏：最大化/还原；鼠标滚轮：滚动列表。\n"
             "• 拖动窗口松手时靠近屏幕边缘会自动吸附对齐。\n"
             "• 在任意一行上右键：上移/下移调整顺序、设置分组、打开K线或东方财富网页。\n\n"
+            "持仓快捷操作：\n"
+            "• 右键窗口空白处 → 快速添加持仓：直接填写代码、金额和买入价。\n"
+            "• 右键任意持仓行 → 编辑这笔持仓：无需进入完整设置页。\n"
+            "• 快速持仓窗口按 Enter 保存、Esc 取消；保存后立即刷新市值与盈亏。\n\n"
             "版本说明：\n"
             "• 持仓总览、标签记忆、指数分区、顶部时钟和市场状态、白灰交替列表。\n"
             "• K线行情在后台安全加载；关闭图表或退出时不会再产生 Tk 线程异常。\n"
