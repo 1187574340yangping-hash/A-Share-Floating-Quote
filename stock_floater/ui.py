@@ -60,7 +60,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.3.1"
+APP_VERSION = "v1.3.2"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -314,6 +314,7 @@ class StockFloaterApp:
         self._current_resize_cursor = ""
         self.refresh_job: str | None = None
         self.refresh_inflight = False
+        self.refresh_pending = False
         self.last_stock_quotes: dict[str, StockQuote] = {}
         self.last_board_quotes: dict[str, BoardQuote] = {}
         self.last_market_quotes: dict[str, MarketIndicator] = {}
@@ -481,7 +482,7 @@ class StockFloaterApp:
         self.menu.add_command(label="缩放", command=self.open_scale)
         self.menu.add_command(label="透明度", command=self.open_opacity)
         self.menu.add_separator()
-        self.menu.add_command(label="立即刷新", command=self.refresh_quotes)
+        self.menu.add_command(label="立即刷新", command=self.request_refresh)
         self.menu.add_command(label="回到屏幕内", command=self.reset_window_position)
         self.menu.add_command(label="置顶/取消置顶", command=self.toggle_topmost)
         self.menu.add_separator()
@@ -502,7 +503,7 @@ class StockFloaterApp:
         self.root.bind("<Map>", self._on_root_map, add="+")
         self.root.bind("<F1>", lambda _event: self.open_help())
         self.root.bind("<Control-comma>", lambda _event: self.open_settings())
-        self.root.bind("<Control-r>", lambda _event: self.refresh_quotes())
+        self.root.bind("<Control-r>", lambda _event: self.request_refresh())
         self.root.bind("<Control-Tab>", self._toggle_active_view)
         self.root.bind("<Control-h>", lambda _event: self.hide_window())
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -2094,6 +2095,8 @@ class StockFloaterApp:
         boards = [(board.code, board.name) for board in self._visible_boards()]
         market_keys = self._visible_market_keys()
         if not stocks and not boards and not market_keys:
+            self.refresh_pending = False
+            self._configure_label(self.status_label, text="暂无行情项 · 右键设置", fg="#9aa4ad")
             self.schedule_next_refresh()
             return
         if self.refresh_inflight:
@@ -2104,6 +2107,22 @@ class StockFloaterApp:
         threading.Thread(target=self._fetch_quotes_worker, args=(stocks, boards, market_keys), daemon=True).start()
         self.root.after(100, self.consume_quotes)
         self.schedule_next_refresh()
+
+    def request_refresh(self) -> str:
+        """Run an explicit refresh without losing clicks or duplicating timers."""
+        if self.refresh_job:
+            try:
+                self.root.after_cancel(self.refresh_job)
+            except tk.TclError:
+                pass
+            self.refresh_job = None
+        if self.refresh_inflight:
+            self.refresh_pending = True
+            self._configure_label(self.status_label, text="行情刷新中 · 已排队", fg="#f5a623")
+            return "break"
+        self._configure_label(self.status_label, text="行情刷新中...", fg="#38bdf8")
+        self.refresh_quotes()
+        return "break"
 
     def _fetch_quotes_worker(
         self,
@@ -2148,6 +2167,16 @@ class StockFloaterApp:
         self.last_market_quotes = market_quotes
         self._cache_resolved_codes(quotes, board_quotes)
         self.render_all_rows(quotes, board_quotes, market_quotes)
+        if self.refresh_pending:
+            self.refresh_pending = False
+            if self.refresh_job:
+                try:
+                    self.root.after_cancel(self.refresh_job)
+                except tk.TclError:
+                    pass
+                self.refresh_job = None
+            self._configure_label(self.status_label, text="行情刷新中...", fg="#38bdf8")
+            self.root.after_idle(self.refresh_quotes)
 
     def _update_quote_status(
         self,
@@ -2704,6 +2733,7 @@ class StockFloaterApp:
             "版本说明：\n"
             "• 持仓总览、标签记忆、指数分区、顶部时钟和市场状态、白灰交替列表。\n"
             "• K线行情在后台安全加载；关闭图表或退出时不会再产生 Tk 线程异常。\n"
+            "• 手动刷新会显示进度；刷新正忙时自动排队，完成后补刷一次。\n"
             "• 配置自动备份、损坏恢复、异常日志（菜单可查看）和开机启动设置。\n\n"
         )
         text.insert("1.0", guide)

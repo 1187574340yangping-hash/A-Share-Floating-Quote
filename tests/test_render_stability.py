@@ -158,6 +158,31 @@ class RenderStabilityTests(unittest.TestCase):
                 app.root.after_cancel(app.refresh_job)
             app.root.destroy()
 
+    def test_manual_refresh_queues_one_followup_and_cancels_old_timer(self) -> None:
+        app = StockFloaterApp()
+        app.root.withdraw()
+        try:
+            app.settings = AppSettings(stocks=[StockItem(code="sh600519", name="贵州茅台")])
+            app.refresh_inflight = True
+            app.refresh_job = app.root.after(60_000, lambda: None)
+
+            result = app.request_refresh()
+
+            self.assertEqual(result, "break")
+            self.assertTrue(app.refresh_pending)
+            self.assertIsNone(app.refresh_job)
+            self.assertIn("已排队", app.status_label.cget("text"))
+
+            app.quote_queue.put(({}, {}, {}))
+            with patch.object(app.root, "after_idle") as after_idle:
+                app.consume_quotes()
+                after_idle.assert_called_once_with(app.refresh_quotes)
+            self.assertFalse(app.refresh_pending)
+        finally:
+            if app.refresh_job:
+                app.root.after_cancel(app.refresh_job)
+            app.root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
