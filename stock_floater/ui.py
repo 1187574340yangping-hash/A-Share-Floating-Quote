@@ -60,7 +60,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.4.4"
+APP_VERSION = "v1.4.5"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -289,10 +289,8 @@ class StockFloaterApp:
         self.backdrop = tk.Toplevel(self.root)
         self.backdrop.overrideredirect(True)
         self.backdrop.attributes("-topmost", self.settings.always_on_top)
-        try:
-            self.backdrop.attributes("-disabled", True)
-        except tk.TclError:
-            pass
+        # 不禁用背景窗：主文字层被透明色抠除的区域会把鼠标事件交给它。
+        # 背景窗随后把右键/滚轮转回主窗口逻辑，否则半透明空白处右键会丢失。
         self.backdrop.configure(bg=self._frost_color())
         self.backdrop.geometry(self.root.geometry())
         self._stack_backdrop()
@@ -529,6 +527,10 @@ class StockFloaterApp:
         self.root.bind("<ButtonPress-3>", self.start_right_drag)
         self.root.bind("<B3-Motion>", self.on_right_drag)
         self.root.bind("<ButtonRelease-3>", self.finish_right_drag)
+        self.backdrop.bind("<ButtonPress-3>", self.start_right_drag)
+        self.backdrop.bind("<B3-Motion>", self.on_right_drag)
+        self.backdrop.bind("<ButtonRelease-3>", self.finish_right_drag)
+        self.backdrop.bind("<MouseWheel>", self._on_mousewheel)
         self._bind_middle_opacity(self.root)
         self._bind_main_resize(self.root)
         self.root.bind("<Configure>", self._sync_backdrop, add="+")
