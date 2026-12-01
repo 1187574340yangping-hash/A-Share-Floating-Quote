@@ -60,7 +60,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.4.3"
+APP_VERSION = "v1.4.4"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -353,8 +353,8 @@ class StockFloaterApp:
             text="⠿",
             bg=TITLE_BG,
             fg=TITLE_MUTED_FG,
-            font=self._font(11, weight="bold"),
-            padx=self._scaled(7),
+            font=self._font(16, weight="bold"),
+            padx=max(10, self._scaled(10)),
             cursor="fleur",
         )
         self.drag_handle.pack(side="left", fill="y")
@@ -365,7 +365,7 @@ class StockFloaterApp:
             text="A股盯盘",
             bg=TITLE_BG,
             fg=TITLE_FG,
-            font=self._font(8),
+            font=self._font(10),
             padx=self._scaled(6),
         )
         self.title_label.pack(side="left", fill="y")
@@ -375,7 +375,7 @@ class StockFloaterApp:
             text="行情 --:--",
             bg=TITLE_BG,
             fg="#9aa4ad",
-            font=self._font(7),
+            font=self._font(9),
             padx=self._scaled(8),
         )
         self.status_label.pack(side="left", fill="y")
@@ -3515,10 +3515,11 @@ class StockFloaterApp:
         「按比例算高度」在缩小窗口时必然小于文字行高，标题会被上下切掉（用户
         反馈的「抬头看不见了」）。这里改成行高 + 内边距，缩放再小也不会切字。
         """
-        return max(self._scaled(36), self._line_height(8) + self._scaled(16))
+        # 页头是最主要的拖动入口，不能跟着窗口缩放到难以抓取。
+        return max(48, self._scaled(48), self._line_height(10) + 22)
 
     def _info_bar_height(self) -> int:
-        return max(self._scaled(24), self._line_height(7) + self._scaled(10))
+        return max(30, self._scaled(30), self._line_height(8) + 12)
 
     def _tab_bar_height(self) -> int:
         return max(self._scaled(30), self._line_height(9) + self._scaled(8))
@@ -3561,11 +3562,13 @@ class StockFloaterApp:
 
     def _apply_scale(self) -> None:
         self.container.configure(padx=self._scaled(6), pady=self._scaled(4))
-        self.drag_handle.configure(font=self._font(11, weight="bold"), padx=self._scaled(7))
-        self.title_label.configure(font=self._font(8))
-        self.status_label.configure(font=self._font(7))
-        self.clock_label.configure(font=self._font(7))
-        self.session_label.configure(font=self._font(7))
+        self.drag_handle.configure(
+            font=self._font(16, weight="bold"), padx=max(10, self._scaled(10))
+        )
+        self.title_label.configure(font=self._font(10))
+        self.status_label.configure(font=self._font(9))
+        self.clock_label.configure(font=self._font(8))
+        self.session_label.configure(font=self._font(8))
         for button in (
             self.help_button,
             self.pin_button,
