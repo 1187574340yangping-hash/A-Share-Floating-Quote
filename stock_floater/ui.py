@@ -57,7 +57,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.1.5"
+APP_VERSION = "v1.1.6"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -999,23 +999,26 @@ class StockFloaterApp:
     def _tint_color(self, base: str) -> str:
         """Background color for the current opacity setting.
 
-        Below 100% the flat list background is switched to the transparent
-        color key so the desktop (blurred by the native acrylic effect) really
-        shows through, while the labels stay fully opaque on top of it.
-        A tinted solid is kept as the fallback for the frames that sit inside
-        the transparent area, so the alternating row stripes remain readable.
+        The slider now produces a *continuous* gradient: 100% keeps the original
+        light theme, then every step blends the panel toward the desktop tone so
+        80/60/40/20% all look different. Only at very low opacity (<= 12%) does
+        the background become the transparent color key, letting the desktop
+        (blurred by the native acrylic effect) show through while the labels
+        stay fully opaque on top of it.
         """
         opacity = max(0.0, min(1.0, self.settings.opacity))
         if opacity >= 1.0:
             return base
-        if base in {ROW_BG_A, ROW_BG_B, CHIP_BG}:
+        # Very low opacity switches to the color key so the desktop really
+        # shows through the acrylic; above that a smooth blended solid keeps
+        # every intermediate step visually distinct.
+        if base in {ROW_BG_A, ROW_BG_B, CHIP_BG} and opacity <= 0.12:
             return TRANSPARENT_KEY
         try:
             r, g, b = (int(base[i : i + 2], 16) for i in (1, 3, 5))
         except (ValueError, IndexError):
             return base
-        # 0% still keeps ~18% of the color so the panel never fully vanishes.
-        mix = 0.18 + 0.82 * opacity
+        mix = 0.20 + 0.80 * opacity
         tr, tg, tb = TINT_TARGET
         return "#{:02x}{:02x}{:02x}".format(
             int(r * mix + tr * (1 - mix)),
@@ -1024,23 +1027,28 @@ class StockFloaterApp:
         )
 
     def _fg_for(self, base_fg: str, base_bg: str) -> str:
-        """Pick a readable text color for the current background tint.
+        """Pick a readable text color based on the actual blended background.
 
-        The decision is based on the *actual* blended background luminance, not
-        on a fixed opacity threshold: at 60% the panel is already a mid gray
-        where dark text turns muddy, so the text has to flip to light there too.
+        Text flips to a light tone only once the blended background is dark
+        enough, so each opacity step keeps strong contrast instead of changing
+        abruptly at a single threshold.
         """
         opacity = max(0.0, min(1.0, self.settings.opacity))
         if opacity >= 1.0:
             return base_fg
         blended = self._tint_color(base_bg)
+        if blended == TRANSPARENT_KEY:
+            # The real backdrop is the dark layer, whose own luminance decides.
+            blended = BACKDROP_BG
         try:
             r, g, b = (int(blended[i : i + 2], 16) for i in (1, 3, 5))
         except (ValueError, IndexError):
             return base_fg
-        # Rec. 709 luma of the blended background.
+        # Rec. 709 luma of the blended background. Once the panel drops below
+        # ~45% the mid-gray no longer gives dark text enough contrast, so flip
+        # to the light variants there.
         luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        if luma >= 168:
+        if luma >= 170:
             return base_fg
         if base_fg == ROW_MUTED_FG:
             return ROW_MUTED_FG_INVERTED
@@ -1086,8 +1094,11 @@ class StockFloaterApp:
             self.root.attributes("-alpha", 1.0)
         except tk.TclError:
             pass
+        # 4) backdrop follows the same gradient so the shadow behind the
+        #    transparent rows never jumps from light to dark.
         try:
-            self.backdrop.attributes("-alpha", round(0.12 + 0.88 * opacity, 2))
+            self.backdrop.configure(bg=self._tint_color(ROW_BG_B))
+            self.backdrop.attributes("-alpha", round(0.35 + 0.65 * opacity, 2))
         except (tk.TclError, AttributeError):
             pass
 
@@ -1352,11 +1363,8 @@ class StockFloaterApp:
         return canvas.create_polygon(points, smooth=True, **kwargs)
 
     def _chip_background(self) -> str:
-        """Chip fill that reads well on the current panel background."""
-        opacity = max(0.0, min(1.0, self.settings.opacity))
-        if opacity >= 1.0:
-            return CHIP_BG
-        return CHIP_BG_DARK
+        """Chip fill that follows the same smooth gradient as the panel."""
+        return self._tint_color(CHIP_BG)
 
     def _chip_foreground(self, chip_bg: str) -> str:
         try:
@@ -1364,7 +1372,7 @@ class StockFloaterApp:
         except (ValueError, IndexError):
             return CHIP_FG
         luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        return CHIP_FG if luma >= 150 else CHIP_FG_INVERTED
+        return CHIP_FG if luma >= 170 else CHIP_FG_INVERTED
 
     def _draw_section_chip(self, canvas: tk.Canvas, text: str, accent: str) -> None:
         canvas.delete("all")
