@@ -6,7 +6,7 @@ import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 from .chart_data import (
     ChartTarget,
@@ -59,7 +59,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.1.8"
+APP_VERSION = "v1.1.9"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -317,9 +317,18 @@ class StockFloaterApp:
         # glass colour itself as an opaque tile: invisible, but hittable.
         self._opaque_fill: set[tk.Widget] = set()
         self._native_blur = False
+        self._line_height_cache: dict[tuple[int, float], int] = {}
 
+        # 内容整体让开 RESIZE_EDGE 的缩放边框，否则顶部边框会盖住标题栏第一行
+        # 字的上半截（用户反馈的「抬头看不见了」）。可视面积不变：之前那 8px
+        # 本来也是被边框压住的。
         shell = tk.Frame(self.root, bg=TRANSPARENT_KEY)
-        shell.pack(fill="both", expand=True)
+        shell.pack(
+            fill="both",
+            expand=True,
+            padx=RESIZE_EDGE,
+            pady=RESIZE_EDGE,
+        )
 
         self.title_bar = tk.Frame(shell, bg=TITLE_BG, height=self._title_bar_height())
         self.title_bar.pack(side="top", fill="x")
@@ -387,7 +396,7 @@ class StockFloaterApp:
         self.body_frame = body
         body.pack(side="top", fill="both", expand=True)
 
-        self.view_tabs = tk.Frame(body, bg=TRANSPARENT_KEY, height=self._scaled(30))
+        self.view_tabs = tk.Frame(body, bg=TRANSPARENT_KEY, height=self._tab_bar_height())
         self.view_tabs.pack(side="top", fill="x", padx=self._scaled(6), pady=(self._scaled(3), 0))
         self.view_tabs.pack_propagate(False)
         self.watchlist_tab = self._create_view_tab(self.view_tabs, "自选", "watchlist")
@@ -505,6 +514,9 @@ class StockFloaterApp:
         self._wake_job = self.root.after(250, self._poll_wake)
         self._apply_opacity()
         self._sync_backdrop()
+        # 首次量一次标题栏高度，保证缩放再小也装得下文字（抬头不会被切）。
+        self.root.update_idletasks()
+        self._fit_chrome_heights()
         # Register the native blur once the window is mapped, then start the
         # adaptive desktop-luma sampling loop (自适应半透明).
         self.root.after(120, self._apply_opacity)
@@ -1490,6 +1502,7 @@ class StockFloaterApp:
                 max(1, self.title_bar.winfo_height())
                 + max(1, self.info_bar.winfo_height())
                 + MAXIMIZED_BODY_MARGIN
+                + 2 * RESIZE_EDGE
             )
             return max(self._scaled(200), window_height - chrome)
         chrome = (
@@ -1497,6 +1510,7 @@ class StockFloaterApp:
             + max(1, self.info_bar.winfo_height())
             + max(1, self.view_tabs.winfo_height())
             + 18
+            + 2 * RESIZE_EDGE
         )
         if window_height >= 120:
             return max(self._scaled(120), window_height - chrome)
@@ -3219,18 +3233,60 @@ class StockFloaterApp:
         return max(1, round(value * self.settings.scale))
 
     def _title_bar_height(self) -> int:
-        """标题栏高度，带下限：缩放再小、窗口再矮，抬头也不会被挤没。"""
-        return max(self._scaled(26), 24)
+        """标题栏高度，按字体实际行高算。
+
+        `_font()` 的字号有 8pt 下限，而 `_scaled()` 会随缩放一起变小，所以
+        「按比例算高度」在缩小窗口时必然小于文字行高，标题会被上下切掉（用户
+        反馈的「抬头看不见了」）。这里改成行高 + 内边距，缩放再小也不会切字。
+        """
+        return max(self._scaled(26), self._line_height(8) + self._scaled(8))
 
     def _info_bar_height(self) -> int:
-        return max(self._scaled(20), 18)
+        return max(self._scaled(20), self._line_height(7) + self._scaled(6))
+
+    def _tab_bar_height(self) -> int:
+        return max(self._scaled(30), self._line_height(9) + self._scaled(8))
+
+    def _line_height(self, size: int) -> int:
+        """字体真实行高（像素），带缓存。"""
+        key = (size, round(self.settings.scale, 3))
+        cached = self._line_height_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            height = int(tkfont.Font(font=self._font(size)).metrics("linespace"))
+        except (tk.TclError, AttributeError):
+            height = self._scaled(size) + 8
+        height = max(1, height)
+        self._line_height_cache[key] = height
+        return height
+
+    def _fit_chrome_heights(self) -> None:
+        """让标题栏 / 信息条 / 页签至少和里面的文字一样高，绝不切字。
+
+        单靠字号算高度不可靠：Tk 的 Label 还有自己的 pady/border，且字号有
+        8pt 下限。这里直接取子控件的 `winfo_reqheight()` 作为下限。
+        """
+        for frame, floor in (
+            (self.title_bar, self._title_bar_height),
+            (self.info_bar, self._info_bar_height),
+            (self.view_tabs, self._tab_bar_height),
+        ):
+            try:
+                need = int(floor())
+                for child in frame.winfo_children():
+                    try:
+                        need = max(need, int(child.winfo_reqheight()))
+                    except tk.TclError:
+                        continue
+                frame.configure(height=need)
+            except tk.TclError:
+                continue
 
     def _apply_scale(self) -> None:
         self.container.configure(padx=self._scaled(6), pady=self._scaled(4))
-        self.title_bar.configure(height=self._title_bar_height())
         self.title_label.configure(font=self._font(8))
         self.status_label.configure(font=self._font(7))
-        self.info_bar.configure(height=self._info_bar_height())
         self.clock_label.configure(font=self._font(7))
         self.session_label.configure(font=self._font(7))
         for button in (
@@ -3242,6 +3298,10 @@ class StockFloaterApp:
             self.close_button,
         ):
             button.configure(font=self._font(9))
+        self.watchlist_tab.configure(font=self._font(9, weight="bold"))
+        self.holdings_tab.configure(font=self._font(9, weight="bold"))
+        # 字号改完再量高度，保证标题栏永远装得下文字。
+        self._fit_chrome_heights()
         self._update_scroll_region()
         self._sync_backdrop()
 
