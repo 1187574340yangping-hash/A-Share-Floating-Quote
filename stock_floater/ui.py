@@ -477,6 +477,24 @@ class StockFloaterApp:
         ):
             self._tint_fg_widget(button, TITLE_BG, TITLE_BUTTON_TEXT)
             self._opaque_fill.add(button)
+        # 顶部两行必须是一整块连续色带。若只给文字和按钮保留命中底，
+        # 半透明时就会出现一块有色、一块透空的碎片感。
+        self._header_band_widgets = (
+            self.title_bar,
+            self.title_buttons,
+            self.drag_handle,
+            self.title_label,
+            self.status_label,
+            self.help_button,
+            self.pin_button,
+            self.min_button,
+            self.max_button,
+            self.opacity_button,
+            self.close_button,
+            self.info_bar,
+            self.clock_label,
+            self.session_label,
+        )
         self.canvas_window = self.canvas.create_window(
             (0, 0), window=self.container, anchor="nw"
         )
@@ -853,6 +871,15 @@ class StockFloaterApp:
                 continue
             alive_bg.append((widget, base))
         self._tint_widgets = alive_bg
+
+        # 页头使用统一底色，避免透明抠色把标题、状态、按钮之间切成多个色块。
+        header_bg = self._solid_bg(TITLE_BG)
+        for widget in getattr(self, "_header_band_widgets", ()):
+            try:
+                if widget.winfo_exists():
+                    widget.configure(bg=header_bg)
+            except (tk.TclError, AttributeError):
+                continue
 
         # 缩放热区：半透明时和玻璃同色，100% 时和相邻内容同色 —— 无边框观感。
         for frame in getattr(self, "_edge_frames", ()):
