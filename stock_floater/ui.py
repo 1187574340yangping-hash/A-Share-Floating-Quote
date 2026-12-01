@@ -59,7 +59,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.1.9"
+APP_VERSION = "v1.2.0"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -86,20 +86,31 @@ LUMA_HYSTERESIS = 12.0
 LUMA_TEXT_TARGET = 150.0
 FROST_ALPHA_MIN = 0.26
 FROST_ALPHA_MAX = 0.94
-# 每隔多久重新采样一次桌面亮度（毫秒），让面板跟着桌面/壁纸自适应。
-LUMA_SAMPLE_INTERVAL_MS = 2500
+# 多久巡检一次桌面亮度（毫秒）。一次采样只是几十个 GetPixel，成本极低，
+# 800ms 足够让面板「跟着桌面走」，又不至于太吵。
+LUMA_SAMPLE_INTERVAL_MS = 800
+# 拖动/缩放窗口时 Configure 事件很密集，停手 120ms 后立刻补一次采样，
+# 这样把窗口拖到深色/浅色区域时几乎是即时反应，不用等下一次巡检。
+LUMA_DEBOUNCE_MS = 120
+# 亮度变化超过这个值才重绘，避免桌面轻微渐变导致面板一直闪。
+LUMA_CHANGE_EPSILON = 3.0
 
-# 微信风格标题栏配色。
+# 微信风格标题栏配色。v1.2.0 起标题栏与列表是「同一块表面」：浅色时是一条
+# 极浅的标题带（几乎和列表同色），半透明时和整窗一起变毛玻璃，不再是压在
+# 上面的深色实条 —— 无边框窗口里那种深色条看起来会很割裂。
+TITLE_BAND_BG = "#edf0f5"
 TITLE_BG = TITLE_BAND_BG
-TITLE_FG = "#e6ebf0"
-TITLE_MUTED_FG = "#9aa4ad"
-TITLE_BUTTON_TEXT = "#d9e0e6"
-TITLE_BUTTON_HOVER = "#2b313a"
+TITLE_FG = "#1f2329"
+TITLE_MUTED_FG = "#5b636b"
+TITLE_BUTTON_TEXT = "#3c4043"
+TITLE_BUTTON_HOVER = "#d5dbe2"
+TITLE_BUTTON_HOVER_DARK = "#2b313a"
 CLOSE_HOVER = "#e81123"
-PIN_ACTIVE_FG = "#4ea1ff"
-TAB_BG = "#20242a"
-TAB_FG = "#c9d1d8"
-TAB_ACTIVE_BG = "#e8eaed"
+PIN_ACTIVE_FG = "#2f7ce0"
+PIN_ACTIVE_FG_DARK = "#4ea1ff"
+TAB_BG = "#e3e8ee"
+TAB_FG = "#4b5563"
+TAB_ACTIVE_BG = "#ffffff"
 TAB_ACTIVE_FG = "#e84d2a"
 DEFAULT_MAX_BODY_HEIGHT = 420
 MAXIMIZED_BODY_MARGIN = 56
@@ -163,10 +174,10 @@ FG_PAIRS: dict[str, tuple[str, str]] = {
     UP_COLOR: (UP_COLOR, UP_COLOR_INVERTED),
     DOWN_COLOR: (DOWN_COLOR, DOWN_COLOR_INVERTED),
     NEUTRAL_COLOR: (NEUTRAL_COLOR, NEUTRAL_COLOR_INVERTED),
-    TITLE_FG: ("#1f2329", TITLE_FG),
-    TITLE_MUTED_FG: ("#5b636b", TITLE_MUTED_FG),
-    TITLE_BUTTON_TEXT: ("#3c4043", TITLE_BUTTON_TEXT),
-    TAB_FG: ("#3c4043", TAB_FG),
+    TITLE_FG: (TITLE_FG, ROW_FG_INVERTED),
+    TITLE_MUTED_FG: (TITLE_MUTED_FG, ROW_MUTED_FG_INVERTED),
+    TITLE_BUTTON_TEXT: (TITLE_BUTTON_TEXT, "#e6ebf0"),
+    TAB_FG: (TAB_FG, "#c9d1d8"),
     TAB_ACTIVE_FG: (TAB_ACTIVE_FG, "#ff8a5c"),
 }
 # Backgrounds that become see-through (the transparent colour key) below 100%,
@@ -251,6 +262,7 @@ class StockFloaterApp:
         self._frost_is_light: bool | None = None
         self._sampling_luma = False
         self._luma_job: str | None = None
+        self._luma_debounce_job: str | None = None
         self._active_view = normalize_view(getattr(self.settings, "last_view", "watchlist"))
         self._last_quote_update: datetime | None = None
         self._quote_failed = False
@@ -494,14 +506,17 @@ class StockFloaterApp:
         self.root.bind("<Control-h>", lambda _event: self.hide_window())
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         # Solid hit targets avoid transparent-color click-through at the edges.
+        # 无边框（v1.2.0）：这圈热区不再画成黑框，而是取「紧挨着它的内容颜色」，
+        # 100% 时和标题栏/列表同色，半透明时和玻璃同色 —— 看上去就是没有边框。
         self._edge_frames = []
-        for edge, placement in (
-            ('w', dict(x=0, y=0, width=RESIZE_EDGE, relheight=1)),
-            ('e', dict(relx=1, x=-RESIZE_EDGE, y=0, width=RESIZE_EDGE, relheight=1)),
-            ('n', dict(x=0, y=0, relwidth=1, height=RESIZE_EDGE)),
-            ('s', dict(x=0, rely=1, y=-RESIZE_EDGE, relwidth=1, height=RESIZE_EDGE)),
+        for edge, placement, base in (
+            ('w', dict(x=0, y=0, width=RESIZE_EDGE, relheight=1), ROW_BG_B),
+            ('e', dict(relx=1, x=-RESIZE_EDGE, y=0, width=RESIZE_EDGE, relheight=1), ROW_BG_B),
+            ('n', dict(x=0, y=0, relwidth=1, height=RESIZE_EDGE), TITLE_BG),
+            ('s', dict(x=0, rely=1, y=-RESIZE_EDGE, relwidth=1, height=RESIZE_EDGE), ROW_BG_B),
         ):
-            frame = tk.Frame(self.root, bg=BACKDROP_BG, cursor=RESIZE_CURSORS[edge])
+            frame = tk.Frame(self.root, bg=base, cursor=RESIZE_CURSORS[edge])
+            frame._edge_base = base
             frame.place(**placement)
             self._bind_main_resize(frame)
             self._edge_frames.append(frame)
@@ -823,13 +838,14 @@ class StockFloaterApp:
             alive_bg.append((widget, base))
         self._tint_widgets = alive_bg
 
-        # 缩放边框：半透明时和玻璃同色，不再是一圈粗黑框（它必须保持不透明，
-        # 否则抠色会让边缘变成点击穿透，拖不动窗口大小）。
+        # 缩放热区：半透明时和玻璃同色，100% 时和相邻内容同色 —— 无边框观感。
         for frame in getattr(self, "_edge_frames", ()):
             try:
                 if not frame.winfo_exists():
                     continue
-                frame.configure(bg=self._solid_bg(BACKDROP_BG))
+                frame.configure(
+                    bg=self._solid_bg(getattr(frame, "_edge_base", ROW_BG_B))
+                )
             except (tk.TclError, AttributeError):
                 continue
 
@@ -854,7 +870,7 @@ class StockFloaterApp:
                 widget.configure(bg=base_paint)
                 # The pin button keeps its blue accent while it is enabled.
                 if getattr(widget, "_title_active", False):
-                    widget.configure(fg=PIN_ACTIVE_FG)
+                    widget.configure(fg=self._pin_fg())
                 else:
                     widget.configure(fg=self._fg_for(base_fg, base_bg))
             except (tk.TclError, AttributeError):
@@ -1027,15 +1043,15 @@ class StockFloaterApp:
             # Hover stays an opaque block so the pointer always has feedback,
             # even when the title bar itself is see-through.
             label.configure(
-                bg=(CLOSE_HOVER if label._title_danger else TITLE_BUTTON_HOVER),
-                fg=("#ffffff" if label._title_danger else TITLE_BUTTON_TEXT),
+                bg=self._title_hover_bg(label._title_danger),
+                fg=self._title_hover_fg(label._title_danger),
             )
 
         def on_leave(_event: tk.Event) -> None:
             label.configure(
                 bg=self._solid_bg(TITLE_BG),
                 fg=(
-                    PIN_ACTIVE_FG
+                    self._pin_fg()
                     if label._title_active
                     else self._fg_for(TITLE_BUTTON_TEXT, TITLE_BG)
                 ),
@@ -1220,6 +1236,29 @@ class StockFloaterApp:
             pair = (base_fg, ROW_FG_INVERTED)
         return pair[0] if self._visible_luma() >= LUMA_TEXT_TARGET else pair[1]
 
+    def _pin_fg(self) -> str:
+        """置顶按钮的高亮蓝：深色玻璃上用更亮的蓝，否则会沉进背景。"""
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        if opacity >= 1.0 or self._frost_bright():
+            return PIN_ACTIVE_FG
+        return PIN_ACTIVE_FG_DARK
+
+    def _title_hover_bg(self, danger: bool) -> str:
+        if danger:
+            return CLOSE_HOVER
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        if opacity >= 1.0:
+            return TITLE_BUTTON_HOVER
+        return TITLE_BUTTON_HOVER if self._frost_bright() else TITLE_BUTTON_HOVER_DARK
+
+    def _title_hover_fg(self, danger: bool) -> str:
+        if danger:
+            return "#ffffff"
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        if opacity >= 1.0:
+            return TITLE_BUTTON_TEXT
+        return TITLE_BUTTON_TEXT if self._frost_bright() else "#e6ebf0"
+
     def _tint_bg_widget(self, widget: tk.Widget, base_bg: str) -> None:
         """Register a container whose background must follow the opacity setting."""
         for position, (known, _bg) in enumerate(self._tint_widgets):
@@ -1260,13 +1299,19 @@ class StockFloaterApp:
         except tk.TclError:
             pass
 
-    def _sample_desktop_luma(self, force: bool = False) -> None:
-        """Measure the desktop brightness around the window (自适应)."""
+    def _sample_desktop_luma(self, force: bool = False, settle: bool = True) -> None:
+        """Measure the desktop brightness around the window (自适应).
+
+        ``settle`` runs a pending-idle pass first so the geometry is final; the
+        debounced path (fired right after a drag) skips it, because calling it
+        from inside an event storm is what makes dragging feel sticky.
+        """
         if self._closing or self._hidden or self._sampling_luma:
             return
         self._sampling_luma = True
         try:
-            self.root.update_idletasks()
+            if settle:
+                self.root.update_idletasks()
             sample = desktop_luma_near(
                 self.root.winfo_rootx(),
                 self.root.winfo_rooty(),
@@ -1286,8 +1331,30 @@ class StockFloaterApp:
         self._desktop_spread = spread
         self._frost_bright()
         changed = was_light != self._frost_is_light
-        if changed or force or previous is None or abs(luma - previous) >= 4.0:
+        if (
+            changed
+            or force
+            or previous is None
+            or abs(luma - previous) >= LUMA_CHANGE_EPSILON
+        ):
             self._apply_opacity()
+
+    def _schedule_luma_sample(self) -> None:
+        """把「刚动过窗口」的那一次采样推迟一点点，避免拖拽时狂采样。"""
+        if self._closing:
+            return
+        if self._luma_debounce_job is not None:
+            try:
+                self.root.after_cancel(self._luma_debounce_job)
+            except (tk.TclError, ValueError):
+                pass
+        self._luma_debounce_job = self.root.after(
+            LUMA_DEBOUNCE_MS, self._run_debounced_luma_sample
+        )
+
+    def _run_debounced_luma_sample(self) -> None:
+        self._luma_debounce_job = None
+        self._sample_desktop_luma(settle=False)
 
     def _poll_desktop_luma(self) -> None:
         if self._closing:
@@ -1337,6 +1404,8 @@ class StockFloaterApp:
         except tk.TclError:
             pass
         self._stack_backdrop()
+        # 窗口动过 -> 桌面背景可能换了，停手后马上重测一次（不等巡检）。
+        self._schedule_luma_sample()
 
     def _on_root_map(self, _event: tk.Event | None = None) -> None:
         if _event is not None and _event.widget is not self.root:
@@ -1357,7 +1426,7 @@ class StockFloaterApp:
         self.pin_button._title_active = self.settings.always_on_top
         self.pin_button.configure(
             fg=(
-                PIN_ACTIVE_FG
+                self._pin_fg()
                 if self.settings.always_on_top
                 else self._fg_for(TITLE_BUTTON_TEXT, TITLE_BG)
             )
@@ -3202,6 +3271,12 @@ class StockFloaterApp:
             except (tk.TclError, ValueError):
                 pass
             self._luma_job = None
+        if self._luma_debounce_job:
+            try:
+                self.root.after_cancel(self._luma_debounce_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._luma_debounce_job = None
         close_wake_event()
         if self._tray is not None:
             self._tray.close()
