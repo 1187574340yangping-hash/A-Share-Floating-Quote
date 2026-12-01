@@ -57,7 +57,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.1.6"
+APP_VERSION = "v1.1.7"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -70,9 +70,14 @@ TRANSPARENT_KEY = "#010203"
 # Desktop tone used to blend panel backgrounds when opacity < 100%.
 TINT_TARGET = (0x2B, 0x31, 0x38)
 TITLE_BAND_BG = "#15181d"
+# The backdrop layer carries the translucency. Its tint slides from a light
+# gray (100%, opaque) to a dark tone (0%, see-through) while alpha drops.
+BACKDROP_TINT_LIGHT = (0xF1, 0xF4, 0xF8)
+BACKDROP_TINT_DARK = (0x16, 0x1B, 0x22)
 
-# 微信风格标题栏配色
-TITLE_BG = TRANSPARENT_KEY
+# 微信风格标题栏配色. The title bar stays a solid dark strip so its light
+# text is always readable; only the quote list is translucent.
+TITLE_BG = TITLE_BAND_BG
 TITLE_FG = "#e6ebf0"
 TITLE_BUTTON_TEXT = "#d9e0e6"
 TITLE_BUTTON_HOVER = "#2b313a"
@@ -996,59 +1001,59 @@ class StockFloaterApp:
     def _window_alpha(self) -> float:
         return 1.0
 
-    def _tint_color(self, base: str) -> str:
-        """Background color for the current opacity setting.
+    def _backdrop_tint(self, opacity: float) -> str:
+        """Color painted on the translucent backdrop layer.
 
-        The slider now produces a *continuous* gradient: 100% keeps the original
-        light theme, then every step blends the panel toward the desktop tone so
-        80/60/40/20% all look different. Only at very low opacity (<= 12%) does
-        the background become the transparent color key, letting the desktop
-        (blurred by the native acrylic effect) show through while the labels
-        stay fully opaque on top of it.
+        At 100% it is the normal light panel; as opacity drops it slides to a
+        dark frosted tone. The backdrop owns a *separate* window whose `-alpha`
+        can change without fading the text drawn on the main window.
+        """
+        opacity = max(0.0, min(1.0, opacity))
+        light = BACKDROP_TINT_LIGHT
+        dark = BACKDROP_TINT_DARK
+        return "#{:02x}{:02x}{:02x}".format(
+            int(dark[0] + (light[0] - dark[0]) * opacity),
+            int(dark[1] + (light[1] - dark[1]) * opacity),
+            int(dark[2] + (light[2] - dark[2]) * opacity),
+        )
+
+    def _backdrop_alpha(self, opacity: float) -> float:
+        """Backdrop alpha: fully opaque at 100%, see-through at 0%."""
+        return round(0.30 + 0.70 * opacity, 2)
+
+    def _tint_color(self, base: str) -> str:
+        """Background color painted on the MAIN window (where text lives).
+
+        100% -> the original solid light theme. Below 100% every panel/row
+        background becomes the transparent color key, so the main window shows
+        only fully opaque text while the separate backdrop layer behind it
+        supplies the translucent, desktop-blurred background.
         """
         opacity = max(0.0, min(1.0, self.settings.opacity))
         if opacity >= 1.0:
             return base
-        # Very low opacity switches to the color key so the desktop really
-        # shows through the acrylic; above that a smooth blended solid keeps
-        # every intermediate step visually distinct.
-        if base in {ROW_BG_A, ROW_BG_B, CHIP_BG} and opacity <= 0.12:
+        if base in {ROW_BG_A, ROW_BG_B, CHIP_BG}:
             return TRANSPARENT_KEY
-        try:
-            r, g, b = (int(base[i : i + 2], 16) for i in (1, 3, 5))
-        except (ValueError, IndexError):
-            return base
-        mix = 0.20 + 0.80 * opacity
-        tr, tg, tb = TINT_TARGET
-        return "#{:02x}{:02x}{:02x}".format(
-            int(r * mix + tr * (1 - mix)),
-            int(g * mix + tg * (1 - mix)),
-            int(b * mix + tb * (1 - mix)),
-        )
+        return base
 
     def _fg_for(self, base_fg: str, base_bg: str) -> str:
-        """Pick a readable text color based on the actual blended background.
+        """Pick a fully opaque text color for the visible backdrop tint.
 
-        Text flips to a light tone only once the blended background is dark
-        enough, so each opacity step keeps strong contrast instead of changing
-        abruptly at a single threshold.
+        Text is decided by the backdrop's tint (what the eye actually sees
+        behind the transparent rows), so it flips exactly once as the panel
+        turns dark. Text itself is never given any alpha.
         """
         opacity = max(0.0, min(1.0, self.settings.opacity))
         if opacity >= 1.0:
             return base_fg
-        blended = self._tint_color(base_bg)
-        if blended == TRANSPARENT_KEY:
-            # The real backdrop is the dark layer, whose own luminance decides.
-            blended = BACKDROP_BG
+        blended = self._backdrop_tint(opacity)
         try:
             r, g, b = (int(blended[i : i + 2], 16) for i in (1, 3, 5))
         except (ValueError, IndexError):
             return base_fg
-        # Rec. 709 luma of the blended background. Once the panel drops below
-        # ~45% the mid-gray no longer gives dark text enough contrast, so flip
-        # to the light variants there.
+        # Rec. 709 luma of the visible backdrop.
         luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        if luma >= 170:
+        if luma >= 165:
             return base_fg
         if base_fg == ROW_MUTED_FG:
             return ROW_MUTED_FG_INVERTED
@@ -1078,29 +1083,27 @@ class StockFloaterApp:
 
     def _apply_opacity(self) -> None:
         opacity = max(0.0, min(1.0, self.settings.opacity))
-        # 1) native acrylic behind the window (Win11 DWM, Win10 accent policy)
-        hwnd = window_handle(self.root)
-        if hwnd:
-            self._native_blur = apply_background_blur(hwnd, opacity)
-        # 2) paint the flat areas with the blended tint so the background
-        #    really becomes see-through, then re-tint every labelled row.
+        # 1) main window keeps alpha 1.0: text drawn here is ALWAYS fully opaque.
+        #    Below 100% its panel/row backgrounds are punched out with the
+        #    transparent color key, so only text and colored accents remain.
         try:
+            self.root.attributes("-alpha", 1.0)
             self.canvas.configure(bg=self._tint_color(ROW_BG_B))
         except tk.TclError:
             pass
         self._reapply_text_tint()
-        # 3) root stays at alpha 1.0 so text never fades.
+        # 2) the separate backdrop window carries the translucency: its tint
+        #    slides light -> dark and its alpha slides 1.0 -> 0.30, letting the
+        #    desktop (with the native blur below) show through behind the text.
         try:
-            self.root.attributes("-alpha", 1.0)
-        except tk.TclError:
-            pass
-        # 4) backdrop follows the same gradient so the shadow behind the
-        #    transparent rows never jumps from light to dark.
-        try:
-            self.backdrop.configure(bg=self._tint_color(ROW_BG_B))
-            self.backdrop.attributes("-alpha", round(0.35 + 0.65 * opacity, 2))
+            self.backdrop.configure(bg=self._backdrop_tint(opacity))
+            self.backdrop.attributes("-alpha", self._backdrop_alpha(opacity))
         except (tk.TclError, AttributeError):
             pass
+        # 3) native acrylic behind the backdrop (Win11 DWM, Win10 accent).
+        hwnd = window_handle(self.backdrop)
+        if hwnd:
+            self._native_blur = apply_background_blur(hwnd, opacity)
 
     def _sync_backdrop(self, _event: tk.Event | None = None) -> None:
         backdrop = getattr(self, "backdrop", None)
@@ -1363,8 +1366,20 @@ class StockFloaterApp:
         return canvas.create_polygon(points, smooth=True, **kwargs)
 
     def _chip_background(self) -> str:
-        """Chip fill that follows the same smooth gradient as the panel."""
-        return self._tint_color(CHIP_BG)
+        """Chip fill follows the backdrop tint, always a solid readable pill."""
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        if opacity >= 1.0:
+            return CHIP_BG
+        # Slightly lighter than the backdrop so the pill stands out on it.
+        base = self._backdrop_tint(opacity)
+        try:
+            r, g, b = (int(base[i : i + 2], 16) for i in (1, 3, 5))
+        except (ValueError, IndexError):
+            return base
+        lift = 12
+        return "#{:02x}{:02x}{:02x}".format(
+            min(255, r + lift), min(255, g + lift), min(255, b + lift)
+        )
 
     def _chip_foreground(self, chip_bg: str) -> str:
         try:
