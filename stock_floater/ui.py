@@ -60,7 +60,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.4.1"
+APP_VERSION = "v1.4.2"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -85,8 +85,8 @@ LUMA_SPLIT = 128.0
 LUMA_HYSTERESIS = 12.0
 # 文字与玻璃底之间至少保留的亮度差（对比度 ≈ 4.5:1）。
 LUMA_TEXT_TARGET = 150.0
-FROST_ALPHA_MIN = 0.26
-FROST_ALPHA_MAX = 0.94
+FROST_ALPHA_MIN = 0.0
+FROST_ALPHA_MAX = 1.0
 # 多久巡检一次桌面亮度（毫秒）。一次采样只是几十个 GetPixel，成本极低，
 # 800ms 足够让面板「跟着桌面走」，又不至于太吵。
 LUMA_SAMPLE_INTERVAL_MS = 800
@@ -129,7 +129,7 @@ RESIZE_CURSORS = {
     "ws": "size_ne_sw",
 }
 RESIZE_CURSOR_VALUES = frozenset(RESIZE_CURSORS.values()) | {"sizing"}
-OPACITY_LEVELS = (1.0, 0.8, 0.6, 0.4, 0.2)
+OPACITY_LEVELS = (1.0, 0.8, 0.6, 0.4, 0.2, 0.0)
 GROUP_PALETTE = (
     "#4ea1ff",
     "#f5a623",
@@ -356,7 +356,7 @@ class StockFloaterApp:
             font=self._font(8),
             padx=self._scaled(6),
         )
-        self.title_label.pack(side="left")
+        self.title_label.pack(side="left", fill="y")
         self._bind_title_drag(self.title_label)
         self.status_label = tk.Label(
             self.title_bar,
@@ -364,9 +364,9 @@ class StockFloaterApp:
             bg=TITLE_BG,
             fg="#9aa4ad",
             font=self._font(7),
-            padx=self._scaled(2),
+            padx=self._scaled(8),
         )
-        self.status_label.pack(side="left")
+        self.status_label.pack(side="left", fill="y")
         self._bind_title_drag(self.status_label)
 
         title_buttons = tk.Frame(self.title_bar, bg=TITLE_BG)
@@ -393,7 +393,7 @@ class StockFloaterApp:
             font=self._font(7),
             anchor="w",
         )
-        self.clock_label.pack(side="left", padx=self._scaled(8))
+        self.clock_label.pack(side="left", fill="y", padx=self._scaled(8))
         self.session_label = tk.Label(
             self.info_bar,
             text="",
@@ -402,7 +402,7 @@ class StockFloaterApp:
             font=self._font(7),
             anchor="e",
         )
-        self.session_label.pack(side="right", padx=self._scaled(8))
+        self.session_label.pack(side="right", fill="y", padx=self._scaled(8))
         for widget in (self.info_bar, self.clock_label, self.session_label):
             self._bind_title_drag(widget)
 
@@ -1174,27 +1174,10 @@ class StockFloaterApp:
         opacity = max(0.0, min(1.0, opacity))
         if opacity >= 1.0:
             return 1.0
-        base = FROST_ALPHA_MIN + (1.0 - FROST_ALPHA_MIN) * opacity
-        spread = self._desktop_spread
-        if spread:
-            # 亮度标准差 0..~64 映射到 0..35% 的加厚。
-            base *= 1.0 + min(0.35, spread / 180.0)
-        desktop = self._desktop_luma
-        if desktop is None:
-            return round(max(FROST_ALPHA_MIN, min(FROST_ALPHA_MAX, base)), 2)
-        frost = self._frost_luma()
-        if frost >= 128.0:
-            # 浅色玻璃 + 深色字：叠加后的亮度必须够高。
-            needed = 0.0
-            if desktop < LUMA_TEXT_TARGET:
-                needed = (LUMA_TEXT_TARGET - desktop) / max(1.0, frost - desktop)
-        else:
-            # 深色玻璃 + 浅色字：叠加后的亮度必须够低。
-            ceiling = 255.0 - LUMA_TEXT_TARGET
-            needed = 0.0
-            if desktop > ceiling:
-                needed = (desktop - ceiling) / max(1.0, desktop - frost)
-        return round(max(FROST_ALPHA_MIN, min(FROST_ALPHA_MAX, max(base, needed))), 2)
+        # 背景透明度严格服从用户设置。旧逻辑会为了文字对比度自动把玻璃
+        # 加厚，因此即使用户选了很低的透明度，仍会看到一整块浅色矩形。
+        # 文字在独立的主窗口层保持 100% 不透明，不需要再强制抬高背景浓度。
+        return round(opacity, 2)
 
     def _visible_luma(self) -> float:
         """毛玻璃压在桌面上之后，肉眼看到的背景亮度。"""
@@ -2802,12 +2785,12 @@ class StockFloaterApp:
             "• 右键点击任意一行：打开K线、东方财富网页、股吧、设置/移动分组、隐藏名称或价格。\n"
             "• 右键空白处打开设置、缩放、透明度、开机启动、启动后隐藏到托盘、查看异常日志和退出；双击标题栏最大化/还原。\n"
             "• 最小化/关闭托盘：隐藏到托盘后可从托盘恢复或退出。\n"
-            "• 右键菜单「透明度」可调 0-100%：低于 100% 整窗变成毛玻璃（标题栏、边框一起透），玻璃会自动适配桌面明暗，文字永远不透明。\n\n"
+            "• 右键菜单「透明度」可调 0-100%：背景严格按数值变透明，0% 时背景完全隐藏，文字永远不透明。\n\n"
             "快捷键与鼠标快捷操作：\n"
             "• F1：打开使用说明；Ctrl+,：打开设置；Ctrl+R：立即刷新行情。\n"
             "• Ctrl+Tab：切换「自选/我的持仓」；Ctrl+H：隐藏到托盘。\n"
             "• 鼠标中键上下拖动：调节背景透明度，文字始终保持 100% 清晰。\n"
-            "• 半透明时拖动窗口，请抓标题文字或标题栏按钮那一块。\n"
+            "• 顶部标题区和下一行时间/状态区都可以左键拖动窗口。\n"
             "• 双击标题栏：最大化/还原；鼠标滚轮：滚动列表。\n"
             "• 拖动窗口松手时靠近屏幕边缘会自动吸附对齐。\n"
             "• 在任意一行上右键：上移/下移调整顺序、设置分组、打开K线或东方财富网页。\n\n"
@@ -2851,7 +2834,7 @@ class StockFloaterApp:
 
         ttk.Label(
             dialog,
-            text="不透明度（仅背景，0% = 最透明；文字始终不透明，并自动适配桌面明暗）",
+            text="不透明度（仅背景，0% = 背景完全透明；文字始终不透明）",
         ).pack(padx=14, pady=(12, 4))
 
         def on_change(_event: object = None) -> None:
@@ -3519,10 +3502,10 @@ class StockFloaterApp:
         「按比例算高度」在缩小窗口时必然小于文字行高，标题会被上下切掉（用户
         反馈的「抬头看不见了」）。这里改成行高 + 内边距，缩放再小也不会切字。
         """
-        return max(self._scaled(26), self._line_height(8) + self._scaled(8))
+        return max(self._scaled(36), self._line_height(8) + self._scaled(16))
 
     def _info_bar_height(self) -> int:
-        return max(self._scaled(20), self._line_height(7) + self._scaled(6))
+        return max(self._scaled(24), self._line_height(7) + self._scaled(10))
 
     def _tab_bar_height(self) -> int:
         return max(self._scaled(30), self._line_height(9) + self._scaled(8))
