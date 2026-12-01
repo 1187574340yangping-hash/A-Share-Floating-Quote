@@ -430,3 +430,167 @@ def window_handle(root) -> int:
     except (AttributeError, OSError):
         pass
     return hwnd
+
+
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+GW_HWNDNEXT = 2
+GW_HWNDPREV = 3
+
+
+def place_window_behind(child_hwnd: int, anchor_hwnd: int) -> bool:
+    """Insert ``child`` directly below ``anchor``, without moving/resizing either.
+
+    ``wm lower`` is unusable for the two-window translucency trick: when both
+    windows are top-most Tk may push the backdrop to the bottom of the whole
+    z-order, and any later restack (geometry change, alpha change, activation)
+    can leave it *above* the text window — the panel then looks like a plain
+    gray sheet with no text on it. Anchoring the backdrop to the main window
+    with ``SetWindowPos`` is deterministic and repeatable.
+    """
+    if not child_hwnd or not anchor_hwnd:
+        return False
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        return bool(
+            user32.SetWindowPos(
+                int(child_hwnd),
+                int(anchor_hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        )
+    except (AttributeError, OSError):
+        return False
+
+
+def window_is_above(upper_hwnd: int, lower_hwnd: int) -> bool | None:
+    """True when ``upper`` is stacked above ``lower``; None when unknown."""
+    if not upper_hwnd or not lower_hwnd:
+        return None
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        # Walk from `lower` towards the top of the z-order.
+        hwnd = int(lower_hwnd)
+        for _ in range(512):
+            hwnd = int(user32.GetWindow(hwnd, GW_HWNDPREV) or 0)
+            if not hwnd:
+                return False
+            if hwnd == int(upper_hwnd):
+                return True
+        return False
+    except (AttributeError, OSError):
+        return None
+
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+CLR_INVALID = 0xFFFFFFFF
+
+
+def _virtual_screen() -> tuple[int, int, int, int]:
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        metrics = user32.GetSystemMetrics
+        return (
+            int(metrics(SM_XVIRTUALSCREEN)),
+            int(metrics(SM_YVIRTUALSCREEN)),
+            int(metrics(SM_CXVIRTUALSCREEN)),
+            int(metrics(SM_CYVIRTUALSCREEN)),
+        )
+    except (AttributeError, OSError):
+        return (0, 0, 0, 0)
+
+
+def desktop_luma_near(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    margin: int = 26,
+    per_edge: int = 7,
+) -> tuple[float, float] | None:
+    """Brightness of the desktop ring just outside a window rect.
+
+    Returns ``(mean, spread)`` in 0-255 units, or None when nothing could be
+    sampled. The floater itself covers the pixels behind it, so the surrounding
+    desktop is sampled instead: ``mean`` decides whether the frosted panel must
+    be light or dark, and ``spread`` tells how busy that background is (a busy
+    wallpaper needs a denser glass for the text to stay readable).
+    """
+    if not sys.platform.startswith("win"):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    except (AttributeError, OSError):
+        return None
+
+    left, top = int(x), int(y)
+    right, bottom = left + int(width), top + int(height)
+    points: list[tuple[int, int]] = []
+    offsets = (margin, margin * 2)
+    for offset in offsets:
+        for step in range(per_edge):
+            ratio = (step + 0.5) / per_edge
+            points.append((int(left + (right - left) * ratio), top - offset))
+            points.append((int(left + (right - left) * ratio), bottom + offset))
+            points.append((left - offset, int(top + (bottom - top) * ratio)))
+            points.append((right + offset, int(top + (bottom - top) * ratio)))
+    # Corners give a better read on a split desktop.
+    points.append((left - margin, top - margin))
+    points.append((right + margin, top - margin))
+    points.append((left - margin, bottom + margin))
+    points.append((right + margin, bottom + margin))
+
+    screen_x, screen_y, screen_w, screen_h = _virtual_screen()
+    try:
+        hdc = user32.GetDC(0)
+    except (AttributeError, OSError):
+        return None
+    if not hdc:
+        return None
+    total = 0.0
+    squares = 0.0
+    valid = 0
+    try:
+        for px, py in points:
+            if screen_w and screen_h:
+                if not (screen_x <= px < screen_x + screen_w):
+                    continue
+                if not (screen_y <= py < screen_y + screen_h):
+                    continue
+            if left <= px < right and top <= py < bottom:
+                continue
+            color = int(gdi32.GetPixel(hdc, int(px), int(py)))
+            if color == CLR_INVALID or color < 0:
+                continue
+            red = color & 0xFF
+            green = (color >> 8) & 0xFF
+            blue = (color >> 16) & 0xFF
+            luma = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+            total += luma
+            squares += luma * luma
+            valid += 1
+    finally:
+        try:
+            user32.ReleaseDC(0, hdc)
+        except (AttributeError, OSError):
+            pass
+    if valid < 4:
+        return None
+    mean = total / valid
+    variance = max(0.0, squares / valid - mean * mean)
+    return (mean, variance**0.5)

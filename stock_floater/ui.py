@@ -48,7 +48,9 @@ from .windowing import (
     close_wake_event,
     consume_wake_request,
     create_wake_event,
+    desktop_luma_near,
     is_startup_enabled,
+    place_window_behind,
     set_startup_enabled,
     startup_command,
     virtual_screen_bounds,
@@ -57,7 +59,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.1.7"
+APP_VERSION = "v1.1.8"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -70,19 +72,35 @@ TRANSPARENT_KEY = "#010203"
 # Desktop tone used to blend panel backgrounds when opacity < 100%.
 TINT_TARGET = (0x2B, 0x31, 0x38)
 TITLE_BAND_BG = "#15181d"
-# The backdrop layer carries the translucency. Its tint slides from a light
-# gray (100%, opaque) to a dark tone (0%, see-through) while alpha drops.
-BACKDROP_TINT_LIGHT = (0xF1, 0xF4, 0xF8)
-BACKDROP_TINT_DARK = (0x16, 0x1B, 0x22)
 
-# 微信风格标题栏配色. The title bar stays a solid dark strip so its light
-# text is always readable; only the quote list is translucent.
+# ---- 自适应毛玻璃 (v1.1.8) -------------------------------------------------
+# 低于 100% 时窗口变成一块「毛玻璃」：背景色只取纯白或近黑，不再用中间灰
+# （中间灰会同时压低文字与背景的对比，看起来像一片糊掉的灰板）。到底用白还是
+# 黑，由窗口四周桌面的平均亮度决定；玻璃的浓度也会自动加厚，保证文字始终清楚。
+FROST_LIGHT = (0xFF, 0xFF, 0xFF)
+FROST_DARK = (0x0D, 0x11, 0x17)
+DESKTOP_LUMA_UNKNOWN = 210.0
+LUMA_SPLIT = 128.0
+LUMA_HYSTERESIS = 12.0
+# 文字与玻璃底之间至少保留的亮度差（对比度 ≈ 4.5:1）。
+LUMA_TEXT_TARGET = 150.0
+FROST_ALPHA_MIN = 0.26
+FROST_ALPHA_MAX = 0.94
+# 每隔多久重新采样一次桌面亮度（毫秒），让面板跟着桌面/壁纸自适应。
+LUMA_SAMPLE_INTERVAL_MS = 2500
+
+# 微信风格标题栏配色。
 TITLE_BG = TITLE_BAND_BG
 TITLE_FG = "#e6ebf0"
+TITLE_MUTED_FG = "#9aa4ad"
 TITLE_BUTTON_TEXT = "#d9e0e6"
 TITLE_BUTTON_HOVER = "#2b313a"
 CLOSE_HOVER = "#e81123"
 PIN_ACTIVE_FG = "#4ea1ff"
+TAB_BG = "#20242a"
+TAB_FG = "#c9d1d8"
+TAB_ACTIVE_BG = "#e8eaed"
+TAB_ACTIVE_FG = "#e84d2a"
 DEFAULT_MAX_BODY_HEIGHT = 420
 MAXIMIZED_BODY_MARGIN = 56
 RESIZE_EDGE = 8
@@ -135,6 +153,27 @@ UP_COLOR_INVERTED = "#ff6b6b"
 DOWN_COLOR_INVERTED = "#3ddc84"
 NEUTRAL_COLOR = "#9fa5a9"
 NEUTRAL_COLOR_INVERTED = "#c2c7cc"
+
+# base fg -> (颜色在浅色玻璃上, 颜色在深色玻璃上). Every text widget is
+# registered with its *base* colour; the adaptive frost picks the matching
+# variant so contrast survives whatever desktop sits behind the window.
+FG_PAIRS: dict[str, tuple[str, str]] = {
+    ROW_FG: (ROW_FG, ROW_FG_INVERTED),
+    ROW_MUTED_FG: (ROW_MUTED_FG, ROW_MUTED_FG_INVERTED),
+    UP_COLOR: (UP_COLOR, UP_COLOR_INVERTED),
+    DOWN_COLOR: (DOWN_COLOR, DOWN_COLOR_INVERTED),
+    NEUTRAL_COLOR: (NEUTRAL_COLOR, NEUTRAL_COLOR_INVERTED),
+    TITLE_FG: ("#1f2329", TITLE_FG),
+    TITLE_MUTED_FG: ("#5b636b", TITLE_MUTED_FG),
+    TITLE_BUTTON_TEXT: ("#3c4043", TITLE_BUTTON_TEXT),
+    TAB_FG: ("#3c4043", TAB_FG),
+    TAB_ACTIVE_FG: (TAB_ACTIVE_FG, "#ff8a5c"),
+}
+# Backgrounds that become see-through (the transparent colour key) below 100%,
+# so the frosted backdrop shows through instead of a solid rectangle.
+PUNCHED_BACKGROUNDS = frozenset(
+    {ROW_BG_A, ROW_BG_B, CHIP_BG, TITLE_BG, TAB_BG, TAB_ACTIVE_BG}
+)
 
 
 def opacity_from_middle_drag(start_opacity: float, dy: int) -> float:
@@ -207,6 +246,11 @@ class StockFloaterApp:
         self._clock_job = None
         self._backdrop_geometry = None
         self._backdrop_band_height = None
+        self._desktop_luma: float | None = None
+        self._desktop_spread: float | None = None
+        self._frost_is_light: bool | None = None
+        self._sampling_luma = False
+        self._luma_job: str | None = None
         self._active_view = normalize_view(getattr(self.settings, "last_view", "watchlist"))
         self._last_quote_update: datetime | None = None
         self._quote_failed = False
@@ -236,12 +280,9 @@ class StockFloaterApp:
             self.backdrop.attributes("-disabled", True)
         except tk.TclError:
             pass
-        self.backdrop.configure(bg=BACKDROP_BG)
+        self.backdrop.configure(bg=self._frost_color())
         self.backdrop.geometry(self.root.geometry())
-        try:
-            self.backdrop.lower(self.root)
-        except tk.TclError:
-            pass
+        self._stack_backdrop()
 
         self.quote_queue: queue.Queue[
             tuple[dict[str, StockQuote], dict[str, BoardQuote], dict[str, MarketIndicator]]
@@ -266,11 +307,21 @@ class StockFloaterApp:
         self.row_layout_signature: tuple | None = None
         self.panels: dict[str, tk.Toplevel] = {}
         self.chart_popup = ChartPopup(self.root, self.settings, save_settings)
+        # Widgets whose background / foreground must follow the opacity slider.
+        # Declared before any widget is built because the title bar and the
+        # view tabs register themselves as they are created.
+        self._tint_widgets: list[tuple[tk.Widget, str]] = []
+        self._fg_widgets: list[tuple[tk.Widget, str, str]] = []
+        # Widgets that must stay clickable while the panel is see-through.
+        # A transparent colour key is click-through on Windows, so these get the
+        # glass colour itself as an opaque tile: invisible, but hittable.
+        self._opaque_fill: set[tk.Widget] = set()
+        self._native_blur = False
 
         shell = tk.Frame(self.root, bg=TRANSPARENT_KEY)
         shell.pack(fill="both", expand=True)
 
-        self.title_bar = tk.Frame(shell, bg=TITLE_BG, height=self._scaled(26))
+        self.title_bar = tk.Frame(shell, bg=TITLE_BG, height=self._title_bar_height())
         self.title_bar.pack(side="top", fill="x")
         self.title_bar.pack_propagate(False)
 
@@ -296,6 +347,7 @@ class StockFloaterApp:
         self._bind_title_drag(self.status_label)
 
         title_buttons = tk.Frame(self.title_bar, bg=TITLE_BG)
+        self.title_buttons = title_buttons
         title_buttons.pack(side="right", fill="y")
         self.close_button = self._create_title_button(title_buttons, "×", self.close, danger=True)
         self.opacity_button = self._create_title_button(title_buttons, "◐", self.cycle_opacity)
@@ -307,7 +359,7 @@ class StockFloaterApp:
         self.help_button = self._create_title_button(title_buttons, "?", self.open_help)
         self._bind_title_drag(self.title_bar)
 
-        self.info_bar = tk.Frame(shell, bg=TITLE_BG, height=self._scaled(20))
+        self.info_bar = tk.Frame(shell, bg=TITLE_BG, height=self._info_bar_height())
         self.info_bar.pack(side="top", fill="x")
         self.info_bar.pack_propagate(False)
         self.clock_label = tk.Label(
@@ -365,14 +417,30 @@ class StockFloaterApp:
             pady=self._scaled(4),
         )
         # Backgrounds that must follow the opacity slider (text colors never do).
-        self._tint_widgets: list[tuple[tk.Widget, str]] = [
-            (self.container, ROW_BG_B),
-            (self.canvas, ROW_BG_B),
-        ]
-        # (widget, base background, base foreground) triples kept in sync so
-        # that text flips to a light color once the panel background is tinted.
-        self._fg_widgets: list[tuple[tk.Widget, str, str]] = []
-        self._native_blur = False
+        self._tint_bg_widget(self.container, ROW_BG_B)
+        self._tint_bg_widget(self.canvas, ROW_BG_B)
+        # 标题栏、信息条、页签也一起半透明（v1.1.8）：边框不再是一条死板实色，
+        # 而是和行情列表同一块毛玻璃，整窗浑然一体。
+        for frame in (self.title_bar, self.info_bar, self.title_buttons):
+            self._tint_bg_widget(frame, TITLE_BG)
+        for label, base_fg in (
+            (self.title_label, TITLE_FG),
+            (self.status_label, TITLE_MUTED_FG),
+            (self.clock_label, TITLE_MUTED_FG),
+            (self.session_label, TITLE_MUTED_FG),
+        ):
+            self._tint_fg_widget(label, TITLE_BG, base_fg)
+            self._opaque_fill.add(label)
+        for button in (
+            self.close_button,
+            self.opacity_button,
+            self.max_button,
+            self.min_button,
+            self.pin_button,
+            self.help_button,
+        ):
+            self._tint_fg_widget(button, TITLE_BG, TITLE_BUTTON_TEXT)
+            self._opaque_fill.add(button)
         self.canvas_window = self.canvas.create_window(
             (0, 0), window=self.container, anchor="nw"
         )
@@ -437,8 +505,10 @@ class StockFloaterApp:
         self._wake_job = self.root.after(250, self._poll_wake)
         self._apply_opacity()
         self._sync_backdrop()
-        # Register the native blur once the window is mapped.
+        # Register the native blur once the window is mapped, then start the
+        # adaptive desktop-luma sampling loop (自适应半透明).
         self.root.after(120, self._apply_opacity)
+        self.root.after(200, self._poll_desktop_luma)
 
     def run(self) -> None:
         self._update_clock()
@@ -741,6 +811,16 @@ class StockFloaterApp:
             alive_bg.append((widget, base))
         self._tint_widgets = alive_bg
 
+        # 缩放边框：半透明时和玻璃同色，不再是一圈粗黑框（它必须保持不透明，
+        # 否则抠色会让边缘变成点击穿透，拖不动窗口大小）。
+        for frame in getattr(self, "_edge_frames", ()):
+            try:
+                if not frame.winfo_exists():
+                    continue
+                frame.configure(bg=self._solid_bg(BACKDROP_BG))
+            except (tk.TclError, AttributeError):
+                continue
+
         # Canvas items do not inherit the Canvas background. Redraw section
         # chips as well, otherwise the old light chip remains after changing
         # opacity until the next full list refresh.
@@ -754,8 +834,17 @@ class StockFloaterApp:
             try:
                 if not widget.winfo_exists():
                     continue
-                widget.configure(bg=self._tint_color(base_bg))
-                widget.configure(fg=self._fg_for(base_fg, base_bg))
+                base_paint = (
+                    self._solid_bg(base_bg)
+                    if widget in self._opaque_fill
+                    else self._tint_color(base_bg)
+                )
+                widget.configure(bg=base_paint)
+                # The pin button keeps its blue accent while it is enabled.
+                if getattr(widget, "_title_active", False):
+                    widget.configure(fg=PIN_ACTIVE_FG)
+                else:
+                    widget.configure(fg=self._fg_for(base_fg, base_bg))
             except (tk.TclError, AttributeError):
                 continue
             alive.append((widget, base_bg, base_fg))
@@ -857,8 +946,8 @@ class StockFloaterApp:
         tab = tk.Label(
             parent,
             text=text,
-            bg="#20242a",
-            fg="#c9d1d8",
+            bg=TAB_BG,
+            fg=TAB_FG,
             font=self._font(9, weight="bold"),
             padx=self._scaled(14),
             pady=self._scaled(4),
@@ -866,6 +955,8 @@ class StockFloaterApp:
         )
         tab.pack(side="left", fill="y", padx=(0, self._scaled(2)))
         tab.bind("<Button-1>", lambda _event: self._set_active_view(view))
+        self._tint_fg_widget(tab, TAB_BG, TAB_FG)
+        self._opaque_fill.add(tab)
         self._bind_main_resize(tab)
         return tab
 
@@ -890,10 +981,10 @@ class StockFloaterApp:
             return
         for view, tab in (("watchlist", self.watchlist_tab), ("holdings", self.holdings_tab)):
             active = view == self._active_view
-            tab.configure(
-                bg=("#e8eaed" if active else "#20242a"),
-                fg=("#e84d2a" if active else "#c9d1d8"),
-            )
+            base_bg = TAB_ACTIVE_BG if active else TAB_BG
+            base_fg = TAB_ACTIVE_FG if active else TAB_FG
+            self._tint_fg_widget(tab, base_bg, base_fg)
+            tab.configure(bg=self._solid_bg(base_bg), fg=self._fg_for(base_fg, base_bg))
 
     def _create_title_button(
         self,
@@ -921,6 +1012,8 @@ class StockFloaterApp:
             return "break"
 
         def on_enter(_event: tk.Event) -> None:
+            # Hover stays an opaque block so the pointer always has feedback,
+            # even when the title bar itself is see-through.
             label.configure(
                 bg=(CLOSE_HOVER if label._title_danger else TITLE_BUTTON_HOVER),
                 fg=("#ffffff" if label._title_danger else TITLE_BUTTON_TEXT),
@@ -928,8 +1021,12 @@ class StockFloaterApp:
 
         def on_leave(_event: tk.Event) -> None:
             label.configure(
-                bg=TITLE_BG,
-                fg=(PIN_ACTIVE_FG if label._title_active else TITLE_BUTTON_TEXT),
+                bg=self._solid_bg(TITLE_BG),
+                fg=(
+                    PIN_ACTIVE_FG
+                    if label._title_active
+                    else self._fg_for(TITLE_BUTTON_TEXT, TITLE_BG)
+                ),
             )
 
         label.bind("<Button-1>", invoke)
@@ -997,73 +1094,119 @@ class StockFloaterApp:
             save_settings(self.settings)
         return "break"
 
-    # ---------------- 背景半透明（系统级模糊，文字始终清晰） ----------------
+    # ---------------- 自适应半透明（毛玻璃，文字始终清晰） ----------------
     def _window_alpha(self) -> float:
         return 1.0
 
-    def _backdrop_tint(self, opacity: float) -> str:
-        """Color painted on the translucent backdrop layer.
+    def _frost_bright(self) -> bool:
+        """桌面偏亮就用白色毛玻璃，偏暗就用近黑毛玻璃（带回差防抖）。"""
+        luma = self._desktop_luma
+        if luma is None:
+            luma = DESKTOP_LUMA_UNKNOWN
+        if self._frost_is_light is None:
+            self._frost_is_light = luma >= LUMA_SPLIT
+        elif self._frost_is_light and luma < LUMA_SPLIT - LUMA_HYSTERESIS:
+            self._frost_is_light = False
+        elif not self._frost_is_light and luma > LUMA_SPLIT + LUMA_HYSTERESIS:
+            self._frost_is_light = True
+        return self._frost_is_light
 
-        At 100% it is the normal light panel; as opacity drops it slides to a
-        dark frosted tone. The backdrop owns a *separate* window whose `-alpha`
-        can change without fading the text drawn on the main window.
+    def _frost_rgb(self) -> tuple[int, int, int]:
+        return FROST_LIGHT if self._frost_bright() else FROST_DARK
+
+    def _frost_color(self) -> str:
+        red, green, blue = self._frost_rgb()
+        return "#{:02x}{:02x}{:02x}".format(red, green, blue)
+
+    def _frost_luma(self) -> float:
+        red, green, blue = self._frost_rgb()
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+    def _frost_alpha(self, opacity: float) -> float:
+        """玻璃浓度自适应。
+
+        透明度越低玻璃越薄，但「薄」是有下限的。基准浓度先按用户设定的透明度
+        算出来，再叠加两层自适应：
+          1. 桌面越花（亮度方差大），玻璃越厚，否则文字压在花纹上看不清；
+          2. 再补到刚好让文字有 4.5:1 的对比度。
+        所以桌面很亮、很暗或很花的时候都不会糊成一片看不见字。
         """
         opacity = max(0.0, min(1.0, opacity))
-        light = BACKDROP_TINT_LIGHT
-        dark = BACKDROP_TINT_DARK
-        return "#{:02x}{:02x}{:02x}".format(
-            int(dark[0] + (light[0] - dark[0]) * opacity),
-            int(dark[1] + (light[1] - dark[1]) * opacity),
-            int(dark[2] + (light[2] - dark[2]) * opacity),
-        )
+        if opacity >= 1.0:
+            return 1.0
+        base = FROST_ALPHA_MIN + (1.0 - FROST_ALPHA_MIN) * opacity
+        spread = self._desktop_spread
+        if spread:
+            # 亮度标准差 0..~64 映射到 0..35% 的加厚。
+            base *= 1.0 + min(0.35, spread / 180.0)
+        desktop = self._desktop_luma
+        if desktop is None:
+            return round(max(FROST_ALPHA_MIN, min(FROST_ALPHA_MAX, base)), 2)
+        frost = self._frost_luma()
+        if frost >= 128.0:
+            # 浅色玻璃 + 深色字：叠加后的亮度必须够高。
+            needed = 0.0
+            if desktop < LUMA_TEXT_TARGET:
+                needed = (LUMA_TEXT_TARGET - desktop) / max(1.0, frost - desktop)
+        else:
+            # 深色玻璃 + 浅色字：叠加后的亮度必须够低。
+            ceiling = 255.0 - LUMA_TEXT_TARGET
+            needed = 0.0
+            if desktop > ceiling:
+                needed = (desktop - ceiling) / max(1.0, desktop - frost)
+        return round(max(FROST_ALPHA_MIN, min(FROST_ALPHA_MAX, max(base, needed))), 2)
 
-    def _backdrop_alpha(self, opacity: float) -> float:
-        """Backdrop alpha: fully opaque at 100%, see-through at 0%."""
-        return round(0.30 + 0.70 * opacity, 2)
+    def _visible_luma(self) -> float:
+        """毛玻璃压在桌面上之后，肉眼看到的背景亮度。"""
+        frost = self._frost_luma()
+        desktop = self._desktop_luma
+        if desktop is None:
+            return frost
+        alpha = self._frost_alpha(self.settings.opacity)
+        return alpha * frost + (1.0 - alpha) * desktop
 
     def _tint_color(self, base: str) -> str:
         """Background color painted on the MAIN window (where text lives).
 
-        100% -> the original solid light theme. Below 100% every panel/row
-        background becomes the transparent color key, so the main window shows
-        only fully opaque text while the separate backdrop layer behind it
-        supplies the translucent, desktop-blurred background.
+        100% -> the original solid light theme. Below 100% every panel/row/
+        title background becomes the transparent color key, so the main window
+        shows only fully opaque text while the frosted backdrop layer behind it
+        supplies the translucent background — title bar and border included.
         """
         opacity = max(0.0, min(1.0, self.settings.opacity))
         if opacity >= 1.0:
             return base
-        if base in {ROW_BG_A, ROW_BG_B, CHIP_BG}:
+        if base in PUNCHED_BACKGROUNDS:
             return TRANSPARENT_KEY
         return base
 
-    def _fg_for(self, base_fg: str, base_bg: str) -> str:
-        """Pick a fully opaque text color for the visible backdrop tint.
+    def _solid_bg(self, base_bg: str) -> str:
+        """Background for widgets that must stay clickable while see-through.
 
-        Text is decided by the backdrop's tint (what the eye actually sees
-        behind the transparent rows), so it flips exactly once as the panel
-        turns dark. Text itself is never given any alpha.
+        Windows makes colour-keyed pixels click-through, so a title button
+        painted with the transparent key would only be hittable on its glyphs.
+        These widgets are painted with the glass colour itself instead: it looks
+        like a hole, but the whole tile still receives clicks.
+        """
+        opacity = max(0.0, min(1.0, self.settings.opacity))
+        if opacity >= 1.0:
+            return base_bg
+        return self._frost_color()
+
+    def _fg_for(self, base_fg: str, base_bg: str = "") -> str:
+        """Pick a fully opaque text color for what the eye actually sees.
+
+        Text is decided by the *composited* frost-over-desktop luma, so it
+        flips exactly once as the panel turns from light glass to dark glass.
+        Text itself never gets any alpha.
         """
         opacity = max(0.0, min(1.0, self.settings.opacity))
         if opacity >= 1.0:
             return base_fg
-        blended = self._backdrop_tint(opacity)
-        try:
-            r, g, b = (int(blended[i : i + 2], 16) for i in (1, 3, 5))
-        except (ValueError, IndexError):
-            return base_fg
-        # Rec. 709 luma of the visible backdrop.
-        luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        if luma >= 165:
-            return base_fg
-        if base_fg == ROW_MUTED_FG:
-            return ROW_MUTED_FG_INVERTED
-        if base_fg == UP_COLOR:
-            return UP_COLOR_INVERTED
-        if base_fg == DOWN_COLOR:
-            return DOWN_COLOR_INVERTED
-        if base_fg == NEUTRAL_COLOR:
-            return NEUTRAL_COLOR_INVERTED
-        return ROW_FG_INVERTED
+        pair = FG_PAIRS.get(base_fg)
+        if pair is None:
+            pair = (base_fg, ROW_FG_INVERTED)
+        return pair[0] if self._visible_luma() >= LUMA_TEXT_TARGET else pair[1]
 
     def _tint_bg_widget(self, widget: tk.Widget, base_bg: str) -> None:
         """Register a container whose background must follow the opacity setting."""
@@ -1081,10 +1224,69 @@ class StockFloaterApp:
                 return
         self._fg_widgets.append((widget, base_bg, base_fg))
 
+    def _stack_backdrop(self) -> None:
+        """Keep the translucent layer strictly *below* the text layer.
+
+        Without this the backdrop can drift above the main window after any
+        restack, and the whole panel turns into a grey sheet with no text.
+        """
+        backdrop = getattr(self, "backdrop", None)
+        if backdrop is None or self._closing:
+            return
+        try:
+            if not backdrop.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        root_hwnd = window_handle(self.root)
+        backdrop_hwnd = window_handle(backdrop)
+        if root_hwnd and backdrop_hwnd:
+            if place_window_behind(backdrop_hwnd, root_hwnd):
+                return
+        try:
+            backdrop.lower(self.root)
+        except tk.TclError:
+            pass
+
+    def _sample_desktop_luma(self, force: bool = False) -> None:
+        """Measure the desktop brightness around the window (自适应)."""
+        if self._closing or self._hidden or self._sampling_luma:
+            return
+        self._sampling_luma = True
+        try:
+            self.root.update_idletasks()
+            sample = desktop_luma_near(
+                self.root.winfo_rootx(),
+                self.root.winfo_rooty(),
+                max(1, self.root.winfo_width()),
+                max(1, self.root.winfo_height()),
+            )
+        except (tk.TclError, AttributeError):
+            sample = None
+        finally:
+            self._sampling_luma = False
+        if sample is None:
+            return
+        luma, spread = sample
+        previous = self._desktop_luma
+        was_light = self._frost_is_light
+        self._desktop_luma = luma
+        self._desktop_spread = spread
+        self._frost_bright()
+        changed = was_light != self._frost_is_light
+        if changed or force or previous is None or abs(luma - previous) >= 4.0:
+            self._apply_opacity()
+
+    def _poll_desktop_luma(self) -> None:
+        if self._closing:
+            return
+        self._sample_desktop_luma()
+        self._luma_job = self.root.after(LUMA_SAMPLE_INTERVAL_MS, self._poll_desktop_luma)
+
     def _apply_opacity(self) -> None:
         opacity = max(0.0, min(1.0, self.settings.opacity))
         # 1) main window keeps alpha 1.0: text drawn here is ALWAYS fully opaque.
-        #    Below 100% its panel/row backgrounds are punched out with the
+        #    Below 100% its panel/row/title backgrounds are punched out with the
         #    transparent color key, so only text and colored accents remain.
         try:
             self.root.attributes("-alpha", 1.0)
@@ -1092,15 +1294,16 @@ class StockFloaterApp:
         except tk.TclError:
             pass
         self._reapply_text_tint()
-        # 2) the separate backdrop window carries the translucency: its tint
-        #    slides light -> dark and its alpha slides 1.0 -> 0.30, letting the
-        #    desktop (with the native blur below) show through behind the text.
+        # 2) the separate backdrop window carries the translucency: a pure white
+        #    or near-black frost, whose density adapts to the desktop behind it.
         try:
-            self.backdrop.configure(bg=self._backdrop_tint(opacity))
-            self.backdrop.attributes("-alpha", self._backdrop_alpha(opacity))
+            self.backdrop.configure(bg=self._frost_color())
+            self.backdrop.attributes("-alpha", self._frost_alpha(opacity))
         except (tk.TclError, AttributeError):
             pass
-        # 3) native acrylic behind the backdrop (Win11 DWM, Win10 accent).
+        # 3) z-order: text layer on top, frosted layer right below it.
+        self._stack_backdrop()
+        # 4) native acrylic behind the backdrop (Win11 DWM, Win10 accent).
         hwnd = window_handle(self.backdrop)
         if hwnd:
             self._native_blur = apply_background_blur(hwnd, opacity)
@@ -1109,15 +1312,19 @@ class StockFloaterApp:
         backdrop = getattr(self, "backdrop", None)
         if backdrop is None or self._closing:
             return
-        geometry = self.root.geometry()
         if self._hidden:
-            backdrop.withdraw()
+            try:
+                backdrop.withdraw()
+            except tk.TclError:
+                pass
             return
+        geometry = self.root.geometry()
         try:
             if backdrop.geometry() != geometry:
                 backdrop.geometry(geometry)
         except tk.TclError:
             pass
+        self._stack_backdrop()
 
     def _on_root_map(self, _event: tk.Event | None = None) -> None:
         if _event is not None and _event.widget is not self.root:
@@ -1129,10 +1336,21 @@ class StockFloaterApp:
     def toggle_topmost(self) -> None:
         self.settings.always_on_top = not self.settings.always_on_top
         self.root.attributes("-topmost", self.settings.always_on_top)
+        backdrop = getattr(self, "backdrop", None)
+        if backdrop is not None:
+            try:
+                backdrop.attributes("-topmost", self.settings.always_on_top)
+            except tk.TclError:
+                pass
         self.pin_button._title_active = self.settings.always_on_top
         self.pin_button.configure(
-            fg=(PIN_ACTIVE_FG if self.settings.always_on_top else TITLE_BUTTON_TEXT)
+            fg=(
+                PIN_ACTIVE_FG
+                if self.settings.always_on_top
+                else self._fg_for(TITLE_BUTTON_TEXT, TITLE_BG)
+            )
         )
+        self._stack_backdrop()
         save_settings(self.settings)
 
     def minimize_window(self) -> None:
@@ -1161,12 +1379,8 @@ class StockFloaterApp:
         # No focus_force: restoring the window must not pull the caret out of
         # whatever the user is currently editing.
         self._sync_backdrop()
-        backdrop = getattr(self, "backdrop", None)
-        if backdrop is not None:
-            try:
-                backdrop.lower(self.root)
-            except tk.TclError:
-                pass
+        self._sample_desktop_luma(force=True)
+        self._stack_backdrop()
 
     def _poll_tray(self) -> None:
         if self._closing:
@@ -1366,19 +1580,18 @@ class StockFloaterApp:
         return canvas.create_polygon(points, smooth=True, **kwargs)
 
     def _chip_background(self) -> str:
-        """Chip fill follows the backdrop tint, always a solid readable pill."""
+        """Chip fill follows the frosted backdrop, always a solid readable pill."""
         opacity = max(0.0, min(1.0, self.settings.opacity))
         if opacity >= 1.0:
             return CHIP_BG
-        # Slightly lighter than the backdrop so the pill stands out on it.
-        base = self._backdrop_tint(opacity)
-        try:
-            r, g, b = (int(base[i : i + 2], 16) for i in (1, 3, 5))
-        except (ValueError, IndexError):
-            return base
-        lift = 12
+        red, green, blue = self._frost_rgb()
+        if self._frost_bright():
+            # 浅色玻璃上用一点冷灰，和纯白背景分开。
+            return "#e8eaed"
+        # 深色玻璃上把药丸提亮一点，让它浮起来。
+        lift = 26
         return "#{:02x}{:02x}{:02x}".format(
-            min(255, r + lift), min(255, g + lift), min(255, b + lift)
+            min(255, red + lift), min(255, green + lift), min(255, blue + lift)
         )
 
     def _chip_foreground(self, chip_bg: str) -> str:
@@ -2309,11 +2522,12 @@ class StockFloaterApp:
             "• 右键点击任意一行：打开K线、东方财富网页、股吧、设置/移动分组、隐藏名称或价格。\n"
             "• 右键空白处打开设置、缩放、透明度、开机启动、启动后隐藏到托盘、查看异常日志和退出；双击标题栏退出。\n"
             "• 最小化/关闭托盘：隐藏到托盘后可从托盘恢复或退出。\n"
-            "• 右键菜单「透明度」可调 0-100%，只改变背景，文字保持清晰。\n\n"
+            "• 右键菜单「透明度」可调 0-100%：低于 100% 整窗变成毛玻璃（标题栏、边框一起透），玻璃会自动适配桌面明暗，文字永远不透明。\n\n"
             "快捷键与鼠标快捷操作：\n"
             "• F1：打开使用说明；Ctrl+,：打开设置；Ctrl+R：立即刷新行情。\n"
             "• Ctrl+Tab：切换「自选/我的持仓」；Ctrl+H：隐藏到托盘。\n"
             "• 鼠标中键上下拖动：调节背景透明度，文字始终保持 100% 清晰。\n"
+            "• 半透明时拖动窗口，请抓标题文字或标题栏按钮那一块。\n"
             "• 双击标题栏：退出程序；鼠标滚轮：滚动列表。\n\n"
             "版本说明：\n"
             "• 持仓总览、标签记忆、指数分区、顶部时钟和市场状态、白灰交替列表。\n"
@@ -2347,9 +2561,10 @@ class StockFloaterApp:
         value = tk.DoubleVar(value=round(original * 100))
         readout = ttk.Label(dialog, text=f"{int(round(value.get()))}%")
 
-        ttk.Label(dialog, text="不透明度（仅背景，0% = 最透明，文字始终清晰）").pack(
-            padx=14, pady=(12, 4)
-        )
+        ttk.Label(
+            dialog,
+            text="不透明度（仅背景，0% = 最透明；文字始终不透明，并自动适配桌面明暗）",
+        ).pack(padx=14, pady=(12, 4))
 
         def on_change(_event: object = None) -> None:
             percent = int(round(value.get()))
@@ -2967,6 +3182,12 @@ class StockFloaterApp:
         if self._clock_job:
             self.root.after_cancel(self._clock_job)
             self._clock_job = None
+        if self._luma_job:
+            try:
+                self.root.after_cancel(self._luma_job)
+            except (tk.TclError, ValueError):
+                pass
+            self._luma_job = None
         close_wake_event()
         if self._tray is not None:
             self._tray.close()
@@ -2997,12 +3218,19 @@ class StockFloaterApp:
     def _scaled(self, value: int) -> int:
         return max(1, round(value * self.settings.scale))
 
+    def _title_bar_height(self) -> int:
+        """标题栏高度，带下限：缩放再小、窗口再矮，抬头也不会被挤没。"""
+        return max(self._scaled(26), 24)
+
+    def _info_bar_height(self) -> int:
+        return max(self._scaled(20), 18)
+
     def _apply_scale(self) -> None:
         self.container.configure(padx=self._scaled(6), pady=self._scaled(4))
-        self.title_bar.configure(height=self._scaled(26))
+        self.title_bar.configure(height=self._title_bar_height())
         self.title_label.configure(font=self._font(8))
         self.status_label.configure(font=self._font(7))
-        self.info_bar.configure(height=self._scaled(20))
+        self.info_bar.configure(height=self._info_bar_height())
         self.clock_label.configure(font=self._font(7))
         self.session_label.configure(font=self._font(7))
         for button in (
