@@ -52,6 +52,7 @@ from .windowing import (
     is_startup_enabled,
     place_window_behind,
     set_startup_enabled,
+    snap_window_position,
     startup_command,
     virtual_screen_bounds,
     window_handle,
@@ -59,7 +60,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.2.0"
+APP_VERSION = "v1.3.0"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -1064,7 +1065,7 @@ class StockFloaterApp:
 
     def _bind_title_drag(self, widget: tk.Widget) -> None:
         widget.bind("<ButtonPress-1>", self.start_title_drag)
-        widget.bind("<Double-Button-1>", self._close_from_title_double_click)
+        widget.bind("<Double-Button-1>", self._toggle_from_title_double_click)
         widget.bind("<B1-Motion>", self.on_title_drag)
         widget.bind("<ButtonRelease-1>", self.finish_title_drag)
         widget.bind("<ButtonPress-3>", self.start_right_drag)
@@ -1072,10 +1073,18 @@ class StockFloaterApp:
         widget.bind("<ButtonRelease-3>", self.finish_right_drag)
         self._bind_middle_opacity(widget)
 
-    def _close_from_title_double_click(self, _event: tk.Event) -> str:
+    def _toggle_from_title_double_click(self, _event: tk.Event) -> str:
+        """双击标题栏 = 最大化/还原（Windows 通用手势）。
+
+        v1.2.0 及更早这里是「退出程序」，和所有 Windows 窗口的习惯相反，
+        顺手双击一下就把程序关了，风险远大于便利。退出交给 × 按钮和右键菜单。
+        """
         self._title_drag_start = None
         self._pending_drag_position = None
-        self.close()
+        if self._drag_job is not None:
+            self.root.after_cancel(self._drag_job)
+            self._drag_job = None
+        self.toggle_maximize()
         return "break"
 
     def start_title_drag(self, event: tk.Event) -> str:
@@ -1115,6 +1124,7 @@ class StockFloaterApp:
                 self._drag_job = None
             self._flush_title_drag()
             self._title_drag_start = None
+            self._snap_root_to_edges()
             self._ensure_root_visible()
             self.chart_popup.snap_to_root()
             self.settings.window_x = self.root.winfo_x()
@@ -2266,6 +2276,49 @@ class StockFloaterApp:
         self.row_layout_signature = None
         self.render_all_rows(self.last_stock_quotes, self.last_board_quotes, self.last_market_quotes)
 
+    def _move_target(self, item: object, direction: int) -> tuple[list, int, int] | None:
+        """找出「同组相邻项」的位置；到顶/到底或跨组时返回 None。
+
+        返回 (主列表, 当前下标, 目标下标)。
+        """
+        for collection in (
+            self.settings.stocks,
+            self.settings.holdings,
+            self.settings.boards,
+            self.settings.markets,
+        ):
+            try:
+                index = collection.index(item)
+            except ValueError:
+                continue
+            group = (getattr(item, "group", "") or "").strip()
+            step = -1 if direction < 0 else 1
+            cursor = index + step
+            while 0 <= cursor < len(collection):
+                candidate = collection[cursor]
+                if (getattr(candidate, "group", "") or "").strip() == group:
+                    return collection, index, cursor
+                cursor += step
+            return None
+        return None
+
+    def _can_move(self, item: object, direction: int) -> bool:
+        return self._move_target(item, direction) is not None
+
+    def _move_item(self, item: object, direction: int) -> None:
+        """在同一分组内上移（direction=-1）或下移（+1）一项。
+
+        渲染时分组是用 dict 按「首次出现顺序」收集的，组内顺序就是主列表顺序，
+        所以只要在主列表里跟「同组的相邻项」交换位置，分组顺序和组内顺序都正确。
+        跨组不交换 —— 否则同一个分组会被拆成两段。
+        """
+        found = self._move_target(item, direction)
+        if not found:
+            return
+        collection, index, partner = found
+        collection[index], collection[partner] = collection[partner], collection[index]
+        self._refresh_rows()
+
     def _assign_group(self, item: object, group: str) -> None:
         if not hasattr(item, "group"):
             return
@@ -2311,6 +2364,17 @@ class StockFloaterApp:
             menu.add_command(label="东方财富股吧", command=lambda c=code: self._open_eastmoney_bar(c))
         if isinstance(item, (StockItem, HoldingItem, BoardItem, MarketItem)) and hasattr(item, "group"):
             default_name = self._default_group_name(item)
+            menu.add_separator()
+            menu.add_command(
+                label="上移",
+                state="normal" if self._can_move(item, -1) else "disabled",
+                command=lambda i=item: self._move_item(i, -1),
+            )
+            menu.add_command(
+                label="下移",
+                state="normal" if self._can_move(item, 1) else "disabled",
+                command=lambda i=item: self._move_item(i, 1),
+            )
             menu.add_separator()
             menu.add_command(label="设置分组...", command=lambda i=item: self._prompt_group(i))
             submenu = tk.Menu(menu, tearoff=False)
@@ -2554,6 +2618,29 @@ class StockFloaterApp:
             edge = edge + "e"
         return edge
 
+    def _snap_root_to_edges(self) -> None:
+        """拖动松手后把窗口吸到屏幕边缘。
+
+        只把「虚拟屏幕矩形」当作邻居传进去，于是四条边都能吸：左/上对齐到
+        bounds.x / bounds.y，右/下对齐到 bounds.right / bounds.bottom。阈值沿用
+        windowing 里的默认 16px —— 比鼠标手抖小，比刻意微调大，贴边手感刚好。
+        """
+        if self._maximized:
+            return
+        try:
+            self.root.update_idletasks()
+            width = max(1, self.root.winfo_width())
+            height = max(1, self.root.winfo_height())
+            bounds = virtual_screen_bounds(self.root)
+            x, y = self.root.winfo_x(), self.root.winfo_y()
+            snapped_x, snapped_y = snap_window_position(x, y, width, height, [bounds])
+            if (snapped_x, snapped_y) == (x, y):
+                return
+            self._move_root(snapped_x, snapped_y)
+            self.root.update_idletasks()
+        except tk.TclError:
+            return
+
     def _move_root(self, x: int, y: int) -> None:
         self.root.geometry(f"+{x}+{y}")
 
@@ -2603,7 +2690,7 @@ class StockFloaterApp:
             "• 顶部标签切换「自选」和「我的持仓」；滚轮在列表任意位置上下滚动。\n"
             "• 左键点击价格打开日K，点击涨跌幅打开分时图。\n"
             "• 右键点击任意一行：打开K线、东方财富网页、股吧、设置/移动分组、隐藏名称或价格。\n"
-            "• 右键空白处打开设置、缩放、透明度、开机启动、启动后隐藏到托盘、查看异常日志和退出；双击标题栏退出。\n"
+            "• 右键空白处打开设置、缩放、透明度、开机启动、启动后隐藏到托盘、查看异常日志和退出；双击标题栏最大化/还原。\n"
             "• 最小化/关闭托盘：隐藏到托盘后可从托盘恢复或退出。\n"
             "• 右键菜单「透明度」可调 0-100%：低于 100% 整窗变成毛玻璃（标题栏、边框一起透），玻璃会自动适配桌面明暗，文字永远不透明。\n\n"
             "快捷键与鼠标快捷操作：\n"
@@ -2611,7 +2698,9 @@ class StockFloaterApp:
             "• Ctrl+Tab：切换「自选/我的持仓」；Ctrl+H：隐藏到托盘。\n"
             "• 鼠标中键上下拖动：调节背景透明度，文字始终保持 100% 清晰。\n"
             "• 半透明时拖动窗口，请抓标题文字或标题栏按钮那一块。\n"
-            "• 双击标题栏：退出程序；鼠标滚轮：滚动列表。\n\n"
+            "• 双击标题栏：最大化/还原；鼠标滚轮：滚动列表。\n"
+            "• 拖动窗口松手时靠近屏幕边缘会自动吸附对齐。\n"
+            "• 在任意一行上右键：上移/下移调整顺序、设置分组、打开K线或东方财富网页。\n\n"
             "版本说明：\n"
             "• 持仓总览、标签记忆、指数分区、顶部时钟和市场状态、白灰交替列表。\n"
             "• 配置自动备份、损坏恢复、异常日志（菜单可查看）和开机启动设置。\n\n"
