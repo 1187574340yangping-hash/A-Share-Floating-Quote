@@ -60,7 +60,7 @@ from .windowing import (
 from .tray import TrayIcon
 
 
-APP_VERSION = "v1.4.2"
+APP_VERSION = "v1.4.3"
 REPO_URL = "https://github.com/1187574340yangping-hash/A-Share-Floating-Quote"
 MIN_MAIN_SCALE = 0.5
 MAX_MAIN_SCALE = 1.8
@@ -348,6 +348,18 @@ class StockFloaterApp:
         self.title_bar.pack(side="top", fill="x")
         self.title_bar.pack_propagate(False)
 
+        self.drag_handle = tk.Label(
+            self.title_bar,
+            text="⠿",
+            bg=TITLE_BG,
+            fg=TITLE_MUTED_FG,
+            font=self._font(11, weight="bold"),
+            padx=self._scaled(7),
+            cursor="fleur",
+        )
+        self.drag_handle.pack(side="left", fill="y")
+        self._bind_title_drag(self.drag_handle)
+
         self.title_label = tk.Label(
             self.title_bar,
             text="A股盯盘",
@@ -447,6 +459,7 @@ class StockFloaterApp:
         for frame in (self.title_bar, self.info_bar, self.title_buttons):
             self._tint_bg_widget(frame, TITLE_BG)
         for label, base_fg in (
+            (self.drag_handle, TITLE_MUTED_FG),
             (self.title_label, TITLE_FG),
             (self.status_label, TITLE_MUTED_FG),
             (self.clock_label, TITLE_MUTED_FG),
@@ -2779,7 +2792,7 @@ class StockFloaterApp:
         guide = (
             f"A股盯盘小窗 {APP_VERSION}\n\n"
             "操作指南：\n"
-            "• 左键拖动标题栏移动窗口；拖动四边调整宽高，边缘会显示拉伸光标。\n"
+            "• 按住顶部左侧 ⠿ 图标拖动窗口；拖动四边调整宽高，边缘会显示拉伸光标。\n"
             "• 顶部标签切换「自选」和「我的持仓」；滚轮在列表任意位置上下滚动。\n"
             "• 左键点击价格打开日K，点击涨跌幅打开分时图。\n"
             "• 右键点击任意一行：打开K线、东方财富网页、股吧、设置/移动分组、隐藏名称或价格。\n"
@@ -2790,7 +2803,7 @@ class StockFloaterApp:
             "• F1：打开使用说明；Ctrl+,：打开设置；Ctrl+R：立即刷新行情。\n"
             "• Ctrl+Tab：切换「自选/我的持仓」；Ctrl+H：隐藏到托盘。\n"
             "• 鼠标中键上下拖动：调节背景透明度，文字始终保持 100% 清晰。\n"
-            "• 顶部标题区和下一行时间/状态区都可以左键拖动窗口。\n"
+            "• 顶部左侧 ⠿ 是专用拖动手柄；标题区和下一行时间/状态区也可以拖动。\n"
             "• 双击标题栏：最大化/还原；鼠标滚轮：滚动列表。\n"
             "• 拖动窗口松手时靠近屏幕边缘会自动吸附对齐。\n"
             "• 在任意一行上右键：上移/下移调整顺序、设置分组、打开K线或东方财富网页。\n\n"
@@ -3548,6 +3561,7 @@ class StockFloaterApp:
 
     def _apply_scale(self) -> None:
         self.container.configure(padx=self._scaled(6), pady=self._scaled(4))
+        self.drag_handle.configure(font=self._font(11, weight="bold"), padx=self._scaled(7))
         self.title_label.configure(font=self._font(8))
         self.status_label.configure(font=self._font(7))
         self.clock_label.configure(font=self._font(7))

@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-        filevers=(1, 4, 2, 0),
-        prodvers=(1, 4, 2, 0),
+        filevers=(1, 4, 3, 0),
+        prodvers=(1, 4, 3, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'A股盯盘小窗'),
           StringStruct('FileDescription', 'A股盯盘小窗 · 自选与持仓行情工具'),
-            StringStruct('FileVersion', '1.4.2.0'),
+            StringStruct('FileVersion', '1.4.3.0'),
           StringStruct('InternalName', 'AStockFloater'),
           StringStruct('LegalCopyright', 'Copyright © 2026 A股盯盘小窗'),
           StringStruct('OriginalFilename', 'A股盯盘小窗.exe'),
           StringStruct('ProductName', 'A股盯盘小窗 · 持仓版'),
-            StringStruct('ProductVersion', '1.4.2')
+            StringStruct('ProductVersion', '1.4.3')
         ]
       )
     ]),
